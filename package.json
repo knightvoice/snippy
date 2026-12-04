@@ -22,7 +22,8 @@
       {
         "provider": "github",
         "owner": "knightvoice",
-        "repo": "snippy"
+        "repo": "snippy",
+        "releaseType": "release"
       }
     ],
     "directories": {
