@@ -1,0 +1,393 @@
+// Expansion engine: global keyboard capture (uiohook-napi) + typing buffer +
+// abbreviation matching + expansion via the platform injector.
+//
+// Mirrors TextExpander's daemon: a global low-level keyboard hook feeds a
+// match engine; on a hit we erase the trigger and inject the expansion.
+const { uIOhook } = require('uiohook-napi');
+const { clipboard } = require('electron');
+const crypto = require('node:crypto');
+const injector = require('./injector');
+const activeapp = require('./activeapp');
+
+// Expansions at/over this length (or containing a newline) are inserted
+// atomically via the clipboard instead of typed key-by-key, so they appear in
+// one smooth step rather than visibly retyping.
+const SMOOTH_PASTE_THRESHOLD = 12;
+
+// Wait this many ms after a match before injecting, so the keystroke that
+// triggered the expansion is fully delivered to the focused app first. Without
+// this short settle delay some apps erase one character too many or drop the
+// first injected key — which is what made expansions feel jumpy.
+const INJECT_DELAY_MS = 10;
+
+const MAX_BUFFER = 100;
+
+// --- libuiohook keycode -> character maps (US layout) ---
+// uiohook-napi exposes event.keycode as libuiohook's normalized "virtual"
+// scancode (the same values on Windows/macOS/Linux). rawcode is not provided.
+const LETTERS = {
+  16: 'q', 17: 'w', 18: 'e', 19: 'r', 20: 't', 21: 'y', 22: 'u', 23: 'i', 24: 'o', 25: 'p',
+  30: 'a', 31: 's', 32: 'd', 33: 'f', 34: 'g', 35: 'h', 36: 'j', 37: 'k', 38: 'l',
+  44: 'z', 45: 'x', 46: 'c', 47: 'v', 48: 'b', 49: 'n', 50: 'm'
+};
+const DIGITS = { 2: '1', 3: '2', 4: '3', 5: '4', 6: '5', 7: '6', 8: '7', 9: '8', 10: '9', 11: '0' };
+const DIGITS_SHIFT = { 2: '!', 3: '@', 4: '#', 5: '$', 6: '%', 7: '^', 8: '&', 9: '*', 10: '(', 11: ')' };
+const PUNCT = { // keycode: [unshifted, shifted]
+  12: ['-', '_'], 13: ['=', '+'], 26: ['[', '{'], 27: [']', '}'], 39: [';', ':'],
+  40: ["'", '"'], 41: ['`', '~'], 43: ['\\', '|'], 51: [',', '<'], 52: ['.', '>'], 53: ['/', '?']
+};
+// numpad digits (NumLock on)
+const KP_DIGITS = { 71: '7', 72: '8', 73: '9', 75: '4', 76: '5', 77: '6', 79: '1', 80: '2', 81: '3', 82: '0' };
+
+const KC_BACKSPACE = 14, KC_TAB = 15, KC_ENTER = 28, KC_SPACE = 57, KC_ESC = 1;
+
+// Returns { type: 'char', value } | { type: 'back' } | { type: 'boundary' }
+function classify(e) {
+  // Any Ctrl/Alt/Meta combo is a shortcut, not text -> boundary.
+  if (e.ctrlKey || e.altKey || e.metaKey) return { type: 'boundary' };
+  const k = e.keycode;
+  const shift = !!e.shiftKey;
+
+  if (k === KC_BACKSPACE) return { type: 'back' };
+  if (k === KC_SPACE || k === KC_ENTER || k === KC_TAB || k === KC_ESC) return { type: 'boundary' };
+
+  if (LETTERS[k]) { const c = LETTERS[k]; return { type: 'char', value: shift ? c.toUpperCase() : c }; }
+  if (DIGITS[k]) return { type: 'char', value: shift ? DIGITS_SHIFT[k] : DIGITS[k] };
+  if (PUNCT[k]) return { type: 'char', value: PUNCT[k][shift ? 1 : 0] };
+  if (KP_DIGITS[k]) return { type: 'char', value: KP_DIGITS[k] };
+
+  // Arrows, function keys, nav keys, modifiers, etc. -> boundary
+  return { type: 'boundary' };
+}
+
+// ------------------------------------------------------------------
+// Macros, fill-in fields, and cursor placement
+// ------------------------------------------------------------------
+
+const FIELD_RE = /\{(field|area):([^}=]+)(?:=([^}]*))?\}/g;
+
+// Parse {field:Label} / {field:Label=default} / {area:Label} placeholders.
+// Returns a de-duplicated list in first-seen order.
+function parseFields(raw) {
+  const out = [];
+  const seen = new Set();
+  if (!raw) return out;
+  FIELD_RE.lastIndex = 0;
+  let m;
+  while ((m = FIELD_RE.exec(raw))) {
+    const key = (m[2] || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, label: key, def: m[3] != null ? m[3] : '', multiline: m[1].toLowerCase() === 'area' });
+  }
+  return out;
+}
+
+// Replace {field:...}/{area:...} with the user's submitted values.
+function fillTemplate(template, values) {
+  if (!template) return '';
+  return template.replace(FIELD_RE, (m, type, label, def) => {
+    const key = (label || '').trim();
+    const v = values && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined;
+    if (v != null && v !== '') return v;
+    return def != null ? def : '';
+  });
+}
+
+function applyDateOffset(d, mod) {
+  if (!mod) return;
+  const re = /([+-]\d+)\s*(mo|min|[smhdwy])/gi;
+  let mt;
+  while ((mt = re.exec(mod))) {
+    const n = parseInt(mt[1], 10);
+    switch (mt[2].toLowerCase()) {
+      case 'y': d.setFullYear(d.getFullYear() + n); break;
+      case 'mo': d.setMonth(d.getMonth() + n); break;
+      case 'w': d.setDate(d.getDate() + n * 7); break;
+      case 'd': d.setDate(d.getDate() + n); break;
+      case 'h': d.setHours(d.getHours() + n); break;
+      case 'min': d.setMinutes(d.getMinutes() + n); break;
+      case 'm': d.setMinutes(d.getMinutes() + n); break; // bare m = minutes
+      case 's': d.setSeconds(d.getSeconds() + n); break;
+    }
+  }
+}
+
+// Substitute all value macros. ctx.counter() returns the next counter value.
+function applyMacros(raw, ctx) {
+  if (!raw) return '';
+  let out = raw.replace(/\{(date|time|datetime)([^}]*)\}/gi, (m, kind, mod) => {
+    const d = new Date();
+    applyDateOffset(d, mod);
+    const k = kind.toLowerCase();
+    if (k === 'time') return d.toLocaleTimeString();
+    if (k === 'datetime') return d.toLocaleString();
+    return d.toLocaleDateString();
+  });
+  out = out.replace(/\{uuid\}/gi, () => {
+    try { return crypto.randomUUID(); } catch { return ''; }
+  });
+  out = out.replace(/\{counter\}/gi, () => String(ctx && ctx.counter ? ctx.counter() : 0));
+  try { out = out.replace(/\{clipboard\}/gi, () => clipboard.readText()); } catch {}
+  return out;
+}
+
+// Apply macros + resolve {cursor}. Returns { text, caretLeft }, where caretLeft
+// is how many characters to move the caret back so it lands at the marker.
+function renderTemplate(raw, ctx) {
+  let out = applyMacros(raw, ctx);
+  let caretLeft = 0;
+  if (/\{cursor\}/i.test(out)) {
+    const MARK = '\u0000';
+    let placed = false;
+    out = out.replace(/\{cursor\}/gi, () => {
+      if (!placed) { placed = true; return MARK; }
+      return '';
+    });
+    const mi = out.indexOf(MARK);
+    if (mi >= 0) {
+      caretLeft = Array.from(out.slice(mi + 1)).length;
+      out = out.slice(0, mi) + out.slice(mi + 1);
+    }
+  }
+  return { text: out, caretLeft };
+}
+
+// Smart case: adapt output case to how the trigger was actually typed.
+function capitalizeFirst(text) {
+  const i = text.search(/[A-Za-z]/);
+  if (i < 0) return text;
+  return text.slice(0, i) + text[i].toUpperCase() + text.slice(i + 1);
+}
+function adaptCase(text, typed, stored) {
+  const typedLetters = (typed || '').replace(/[^A-Za-z]/g, '');
+  const storedLetters = (stored || '').replace(/[^A-Za-z]/g, '');
+  if (!typedLetters || typedLetters === storedLetters) return text;
+  // ALL CAPS typed (2+ letters) and the stored trigger wasn't all-caps -> UPPERCASE
+  if (typedLetters.length > 1 && typedLetters === typedLetters.toUpperCase()
+      && storedLetters !== storedLetters.toUpperCase()) {
+    return text.toUpperCase();
+  }
+  // First letter capitalized vs a lowercase stored first letter -> Capitalize output
+  const tf = typedLetters[0], sf = storedLetters[0];
+  if (tf === tf.toUpperCase() && tf !== tf.toLowerCase() && sf === sf.toLowerCase()) {
+    return capitalizeFirst(text);
+  }
+  return text;
+}
+
+class Engine {
+  constructor() {
+    this.enabled = true;
+    this.method = 'type';
+    this.appScope = 'all';
+    this.appList = [];
+    this.smartCase = true;
+    this.testMode = false; // bypass app-scope while the in-app test page is open
+    this.paused = false;   // suspend matching while a popup (fill-in/search) is open
+    this.groups = [];
+    this.byAbbrev = new Map();  // lowercased abbr -> { snip, gid, abbr }
+    this.buffer = '';
+    this.suppress = 0;          // # of self-injected key events still to swallow
+    this.suppressTimer = null;
+    this.running = false;
+    this.counter = 0;
+    this._counterInit = false;
+    this.lastExpansion = null;  // { abbreviation, label } for UI feedback
+    this.onExpand = null;       // optional callback(info)
+    this.onFillIn = null;       // optional callback(payload) -> opens fill-in UI
+    this.onCounter = null;      // optional callback(n) -> persist counter
+  }
+
+  // Build the match table from ENABLED groups only. Keyed by lowercased
+  // abbreviation so smart-case matching can be case-insensitive.
+  setGroups(groups) {
+    this.groups = groups || [];
+    this.byAbbrev = new Map();
+    // Groups are consulted top-to-bottom and snippets within a group in order.
+    // If the same abbreviation is enabled in two places, the FIRST one wins
+    // (the topmost group / uppermost snippet), so a conflict resolves to the
+    // entry that sits above the others in the list.
+    for (const g of this.groups) {
+      if (g.enabled === false) continue;
+      for (const s of (g.snippets || [])) {
+        if (!s.abbreviation) continue;
+        const key = s.abbreviation.toLowerCase();
+        if (this.byAbbrev.has(key)) continue; // keep the first (topmost) match
+        this.byAbbrev.set(key, { snip: s, gid: g.id, abbr: s.abbreviation });
+      }
+    }
+    this.buffer = '';
+  }
+
+  setSettings(settings) {
+    if (!settings) return;
+    this.enabled = settings.enabled !== false;
+    this.method = settings.method === 'paste' ? 'paste' : 'type';
+    this.appScope = settings.appScope || 'all';
+    this.appList = Array.isArray(settings.appList) ? settings.appList : [];
+    this.smartCase = settings.smartCase !== false;
+    // Adopt the persisted counter once; thereafter the in-memory value is
+    // authoritative (persisted outward via onCounter) so it never rolls back.
+    if (!this._counterInit) { this.counter = Number(settings.counter) || 0; this._counterInit = true; }
+  }
+
+  setTestMode(on) { this.testMode = !!on; }
+  setPaused(on) { this.paused = !!on; this.buffer = ''; }
+
+  _nextCounter() {
+    this.counter = (this.counter || 0) + 1;
+    if (this.onCounter) { try { this.onCounter(this.counter); } catch {} }
+    return this.counter;
+  }
+
+  // Apply macros + cursor for a finished template (used by the fill-in flow).
+  render(raw) { return renderTemplate(raw, { counter: () => this._nextCounter() }); }
+  composeFill(template, values) { return this.render(fillTemplate(template, values)); }
+  parseFields(raw) { return parseFields(raw); }
+
+  // Let main add to the suppression counter for keystrokes it injects itself
+  // (fill-in / quick-search paste happen from the main process).
+  suppressEvents(n) { this.suppress += n; this._armSuppress(); }
+  _armSuppress() {
+    clearTimeout(this.suppressTimer);
+    this.suppressTimer = setTimeout(() => { this.suppress = 0; }, 1500);
+  }
+
+  // Is the current foreground app one we should expand in?
+  _appAllowed() {
+    if (this.testMode) return true; // in-app test page: always expand
+    if (this.appScope === 'all' || !this.appList || this.appList.length === 0) return true;
+    if (!activeapp.supported) return true; // fail open if we can't detect
+    const fg = activeapp.getForegroundApp();
+    if (!fg || !fg.name) return true;
+    const name = fg.name.toLowerCase();
+    const inList = this.appList.some((a) => String(a).toLowerCase() === name);
+    return this.appScope === 'except' ? !inList : inList; // 'only' -> inList
+  }
+
+  start() {
+    if (this.running) return;
+    uIOhook.on('keydown', (e) => this._onKey(e, true));
+    uIOhook.on('keyup', (e) => this._onKey(e, false));
+    uIOhook.start();
+    this.running = true;
+    console.log(`[engine] hook started. injector supported=${injector.supported}, platform=${process.platform}, snippets=${this.byAbbrev.size}`);
+  }
+
+  stop() {
+    if (!this.running) return;
+    try { uIOhook.stop(); } catch {}
+    this.running = false;
+  }
+
+  _onKey(e, isDown) {
+    if (process.env.SNIPPY_DEBUG && isDown) {
+      console.log(`[key] down keycode=${e.keycode} shift=${e.shiftKey} ctrl=${e.ctrlKey} alt=${e.altKey} meta=${e.metaKey}`);
+    }
+    // Swallow the key events we synthesized ourselves.
+    if (this.suppress > 0) { this.suppress--; return; }
+    if (!isDown) return;               // buffer logic runs on keydown only
+    if (!this.enabled) return;
+    if (this.paused) { this.buffer = ''; return; } // a popup is open
+
+    const info = classify(e);
+    if (!info) return;
+
+    if (info.type === 'boundary') { this.buffer = ''; return; }
+    if (info.type === 'back') { this.buffer = this.buffer.slice(0, -1); return; }
+
+    // printable char
+    this.buffer += info.value;
+    if (process.env.SNIPPY_DEBUG) console.log(`[buf] "${this.buffer}"`);
+    if (this.buffer.length > MAX_BUFFER) this.buffer = this.buffer.slice(-MAX_BUFFER);
+    this._tryMatch();
+  }
+
+  _tryMatch() {
+    if (this.byAbbrev.size === 0) return;
+    const lower = this.buffer.toLowerCase();
+    // Find the longest abbreviation that is a suffix of the buffer AND is
+    // anchored at a word boundary (start of buffer or a non-word char before).
+    let best = null;
+    for (const [key, rec] of this.byAbbrev) {
+      if (!lower.endsWith(key)) continue;
+      const typed = this.buffer.slice(this.buffer.length - key.length); // original case
+      // When smart-case is off, require an exact-case match.
+      if (!this.smartCase && typed !== rec.abbr) continue;
+      const before = this.buffer.length - key.length - 1;
+      if (before >= 0) {
+        const prev = this.buffer[before];
+        const abbrStartsWord = /\w/.test(rec.abbr[0]);
+        if (abbrStartsWord && /\w/.test(prev)) continue;
+      }
+      if (!best || key.length > best.key.length) best = { key, rec, typed };
+    }
+    if (!best) return;
+    if (!this._appAllowed()) { this.buffer = ''; return; } // not an allowed app
+    this._expand(best.typed, best.rec.snip, best.rec.gid);
+  }
+
+  _expand(typed, snip, gid) {
+    const raw = snip.expansion || '';
+    const backspaces = typed.length;
+    this.buffer = '';
+    this.lastExpansion = { abbreviation: snip.abbreviation, label: snip.label || snip.abbreviation, id: snip.id, groupId: gid };
+
+    // Fill-in forms: erase the trigger now (while the target app still has
+    // focus), capture that window, and hand off to the UI to collect values.
+    const fields = parseFields(raw);
+    if (fields.length && this.onFillIn) {
+      this.suppress += injector.eventCount(backspaces, '');
+      injector.typeExpansion(backspaces, '');
+      this._armSuppress();
+      let handle = null;
+      try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
+      console.log(`[engine] fill-in "${typed}" (${fields.length} field${fields.length === 1 ? '' : 's'})`);
+      try { this.onFillIn({ template: raw, fields, handle, method: this.method, snippet: { id: snip.id, label: snip.label, abbreviation: snip.abbreviation }, gid }); } catch {}
+      return;
+    }
+
+    let { text, caretLeft } = this.render(raw);
+    if (this.smartCase) text = adaptCase(text, typed, snip.abbreviation);
+
+    const usePaste = this.method === 'paste'
+      || text.length >= SMOOTH_PASTE_THRESHOLD
+      || /\n/.test(text);
+
+    // Inject after a short settle delay (see INJECT_DELAY_MS). The suppression
+    // counter is armed inside the timeout, right before we synthesize input, so
+    // the real triggering key's keyup (which arrives during the delay) is not
+    // miscounted against our own injected events.
+    if (usePaste && injector.pasteExpansion) {
+      const prev = clipboard.readText();
+      clipboard.writeText(text); // stage it now so the clipboard has time to settle
+      setTimeout(() => {
+        this.suppress += injector.pasteEventCount(backspaces, caretLeft);
+        this._armSuppress();
+        injector.pasteExpansion(backspaces, caretLeft);
+        setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 300);
+      }, INJECT_DELAY_MS);
+    } else {
+      setTimeout(() => {
+        this.suppress += injector.eventCount(backspaces, text, caretLeft);
+        this._armSuppress();
+        injector.typeExpansion(backspaces, text, caretLeft);
+      }, INJECT_DELAY_MS);
+    }
+
+    console.log(`[engine] expanded "${typed}" -> ${JSON.stringify(text.slice(0, 40))} (${backspaces} backspaces, via=${usePaste ? 'paste' : 'type'})`);
+    const info = { ...this.lastExpansion, chars: text.length, savedChars: Math.max(0, text.length - backspaces) };
+    if (this.onExpand) { try { this.onExpand(info); } catch {} }
+  }
+}
+
+// Backwards-compatible helper (macros only, no counter side effects).
+function renderExpansion(raw) { return renderTemplate(raw, { counter: () => 0 }).text; }
+
+module.exports = new Engine();
+module.exports.renderExpansion = renderExpansion;
+module.exports.renderTemplate = renderTemplate;
+module.exports.parseFields = parseFields;
+module.exports.fillTemplate = fillTemplate;
+module.exports.adaptCase = adaptCase;

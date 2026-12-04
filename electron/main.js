@@ -1,0 +1,434 @@
+const { app, BrowserWindow, Tray, Menu, MenuItem, ipcMain, nativeImage, shell, dialog, globalShortcut, clipboard } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const store = require('./store');
+const engine = require('./engine');
+const injector = require('./injector');
+const activeapp = require('./activeapp');
+
+// Allow the renderer's expansion "beep" to play without a user gesture.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+let mainWindow = null;
+let fillWindow = null;        // fill-in form popup
+let searchWindow = null;      // quick-search popup
+let pendingFill = null;       // { handle, template, method, snippet, gid }
+let searchTarget = null;      // foreground window handle captured when search opened
+let tray = null;
+let data = null;
+let quitting = false;
+let statsSaveTimer = null;
+
+const INDEX_HTML = path.join(__dirname, '..', 'renderer', 'dist', 'index.html');
+const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.png');
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function publicData() {
+  return {
+    settings: data.settings,
+    groups: data.groups,
+    stats: data.stats || store.emptyStats(),
+    platform: process.platform,
+    injectionSupported: injector.supported
+  };
+}
+
+// --- usage stats ---
+function bumpStats(id, savedChars) {
+  if (!data.stats) data.stats = store.emptyStats();
+  data.stats.expansions += 1;
+  data.stats.charsSaved += Math.max(0, savedChars | 0);
+  if (id) data.stats.byId[id] = (data.stats.byId[id] || 0) + 1;
+  scheduleStatsSave();
+}
+function scheduleStatsSave() {
+  clearTimeout(statsSaveTimer);
+  statsSaveTimer = setTimeout(() => { try { store.save(data); } catch {} notifyRenderer(); }, 1200);
+}
+
+function findSnippet(id) {
+  for (const g of data.groups) {
+    const s = (g.snippets || []).find((x) => x.id === id);
+    if (s) return { snip: s, gid: g.id };
+  }
+  return null;
+}
+
+// Put text on the clipboard, re-activate the window the user was typing in,
+// then paste. Used by both fill-in forms and the quick-search popup.
+async function injectToTarget(handle, text, caretLeft) {
+  if (!injector.supported) return;
+  const prev = clipboard.readText();
+  clipboard.writeText(text);
+  if (handle && activeapp.focusWindow) { try { activeapp.focusWindow(handle); } catch {} }
+  await delay(140); // let the OS settle focus on the target window
+  engine.suppressEvents(injector.pasteEventCount(0, caretLeft));
+  injector.pasteExpansion(0, caretLeft);
+  setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 300);
+}
+
+function notifyRenderer() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('data-changed', publicData());
+  }
+}
+
+const { csvToSnippets, espansoToSnippets } = require('./importers');
+
+// --- apply settings-derived side effects (engine, hotkeys, spellcheck, tray) ---
+function applyAll() {
+  engine.setGroups(data.groups);
+  engine.setSettings(data.settings);
+  console.log(`[data] groups=${data.groups.length} abbrevs=${engine.byAbbrev.size} enabled=${data.settings.enabled}`);
+  registerHotkeys();
+  applySpellcheck();
+  applyLoginItem();
+  refreshTray();
+}
+
+// Register/unregister Snippy as a login item. When "start hidden" is on, the
+// login launch passes --hidden so the window stays in the tray.
+function applyLoginItem() {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: !!data.settings.launchAtLogin,
+      args: data.settings.startHidden ? ['--hidden'] : []
+    });
+  } catch (e) { console.warn('[login] setLoginItemSettings failed:', e.message); }
+}
+
+function applySpellcheck() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const ses = mainWindow.webContents.session;
+  try {
+    ses.setSpellCheckerEnabled(!!data.settings.spellcheck);
+    if (data.settings.spellcheck) ses.setSpellCheckerLanguages(['en-US']);
+  } catch {}
+}
+
+function registerHotkeys() {
+  globalShortcut.unregisterAll();
+  const s = data.settings;
+  const bind = (accel, fn) => {
+    if (!accel) return;
+    try { globalShortcut.register(accel, fn); } catch (e) { console.warn('[hotkey] bad accelerator', accel, e.message); }
+  };
+  bind(s.hotkeyEnable, () => setEnabled(true));
+  bind(s.hotkeyDisable, () => setEnabled(false));
+  bind(s.hotkeyToggle, () => setEnabled(!data.settings.enabled));
+  bind(s.hotkeySearch, () => openSearch());
+}
+
+function setEnabled(on) {
+  data.settings.enabled = !!on;
+  engine.setSettings(data.settings);
+  store.save(data);
+  refreshTray();
+  notifyRenderer();
+}
+
+// --- window ---
+function createWindow(opts) {
+  const wantShow = !opts || opts.show !== false;
+  if (mainWindow) { if (wantShow) { mainWindow.show(); mainWindow.focus(); } return; }
+  mainWindow = new BrowserWindow({
+    width: 1000, height: 680, minWidth: 780, minHeight: 500, show: wantShow,
+    title: 'Snippy', icon: ICON_PATH, backgroundColor: '#0f1115',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, spellcheck: true
+    }
+  });
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'dist', 'index.html'));
+
+  mainWindow.webContents.on('did-finish-load', applySpellcheck);
+
+  if (process.env.SNIPPY_DEBUG) {
+    mainWindow.webContents.on('console-message', (_e, level, message, line, src) => {
+      console.log(`[renderer:${level}] ${message} (${src}:${line})`);
+    });
+  }
+  mainWindow.webContents.on('render-process-gone', (_e, d) => console.error('[renderer gone]', d));
+
+  // spellcheck suggestions on right-click
+  mainWindow.webContents.on('context-menu', (_e, params) => {
+    if (!data.settings.spellcheck || !params.misspelledWord) return;
+    const menu = new Menu();
+    for (const s of params.dictionarySuggestions) {
+      menu.append(new MenuItem({ label: s, click: () => mainWindow.webContents.replaceMisspelling(s) }));
+    }
+    if (params.dictionarySuggestions.length) menu.append(new MenuItem({ type: 'separator' }));
+    menu.append(new MenuItem({
+      label: 'Add to dictionary',
+      click: () => mainWindow.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord)
+    }));
+    menu.popup();
+  });
+
+  mainWindow.on('close', (e) => { if (!quitting) { e.preventDefault(); mainWindow.hide(); } });
+  mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+// --- frameless popup windows (fill-in form + quick search) ---
+function createPopup(hash, width, height) {
+  const win = new BrowserWindow({
+    width, height, show: false, frame: false, resizable: false, movable: true,
+    alwaysOnTop: true, skipTaskbar: true, backgroundColor: '#0f1115',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, spellcheck: true
+    }
+  });
+  win.setMenuBarVisibility(false);
+  win.loadFile(INDEX_HTML, { hash });
+  win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
+  return win;
+}
+
+function showPopup(win, send) {
+  engine.setPaused(true);           // don't let typing in the popup trigger expansions
+  win.center();
+  win.show();
+  win.focus();
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+}
+
+function hidePopup(win) {
+  if (win && !win.isDestroyed()) win.hide();
+  engine.setPaused(false);
+}
+
+function openFillIn(payload) {
+  pendingFill = { handle: payload.handle, template: payload.template, method: payload.method, snippet: payload.snippet, gid: payload.gid };
+  if (!fillWindow || fillWindow.isDestroyed()) fillWindow = createPopup('fillin', 480, 440);
+  showPopup(fillWindow, () => fillWindow.webContents.send('fillin-show', {
+    fields: payload.fields,
+    label: payload.snippet.label || payload.snippet.abbreviation
+  }));
+}
+
+let searchArmed = false;
+function openSearch() {
+  let handle = null;
+  try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
+  searchTarget = handle;
+  if (!searchWindow || searchWindow.isDestroyed()) {
+    searchWindow = createPopup('search', 560, 440);
+    // click-away to dismiss (only once it's actually been shown)
+    searchWindow.on('blur', () => { if (searchArmed && searchWindow.isVisible()) { searchArmed = false; hidePopup(searchWindow); } });
+  }
+  searchArmed = false;
+  showPopup(searchWindow, () => {
+    searchWindow.webContents.send('search-show', { groups: data.groups });
+    searchArmed = true;
+  });
+}
+
+// --- tray ---
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    { label: 'Snippy', enabled: false },
+    { type: 'separator' },
+    { label: 'Open Snippet Manager', click: createWindow },
+    { label: 'Expansion enabled', type: 'checkbox', checked: data.settings.enabled, click: (i) => setEnabled(i.checked) },
+    { type: 'separator' },
+    { label: 'Quit Snippy', click: () => { quitting = true; app.quit(); } }
+  ]);
+}
+function refreshTray() { if (tray) tray.setContextMenu(buildTrayMenu()); }
+function createTray() {
+  let img = nativeImage.createFromPath(ICON_PATH);
+  if (img.isEmpty()) img = nativeImage.createEmpty();
+  tray = new Tray(img);
+  tray.setToolTip('Snippy — text expander');
+  tray.on('click', createWindow);
+  refreshTray();
+}
+
+// --- single instance ---
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', createWindow);
+  app.whenReady().then(() => {
+    data = store.load();
+    engine.onExpand = (info) => {
+      bumpStats(info.id, info.savedChars);
+      // Sound is played in the renderer (Web Audio) so it's an actual soft beep.
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('expanded', { ...info, playSound: !!data.settings.playSound });
+      }
+    };
+    engine.onFillIn = (payload) => { try { openFillIn(payload); } catch (e) { console.error('[fillin]', e); } };
+    engine.onCounter = (n) => { data.settings.counter = n; scheduleStatsSave(); };
+    try { engine.start(); } catch (err) { console.error('[engine] start failed:', err); }
+    createTray();
+    createWindow({ show: !process.argv.includes('--hidden') });
+    applyAll();
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  });
+}
+
+app.on('window-all-closed', () => {});
+app.on('before-quit', () => { quitting = true; engine.stop(); globalShortcut.unregisterAll(); });
+
+// --- IPC ---
+ipcMain.handle('get-data', () => publicData());
+
+ipcMain.handle('save-data', (_e, incoming) => {
+  data = store.normalize({ settings: incoming.settings, groups: incoming.groups, stats: data.stats });
+  // The engine's in-memory counter is authoritative; don't let a stale renderer
+  // snapshot roll it back on disk.
+  if (engine._counterInit) data.settings.counter = engine.counter;
+  store.save(data);
+  applyAll();
+  return publicData();
+});
+
+ipcMain.handle('new-id', (_e, prefix) => store.newId(prefix));
+
+ipcMain.handle('list-apps', () => {
+  try { return { supported: activeapp.supported, apps: activeapp.listApps() }; }
+  catch { return { supported: false, apps: [] }; }
+});
+
+ipcMain.handle('copy-text', (_e, text) => {
+  try { require('electron').clipboard.writeText(String(text || '')); return true; } catch { return false; }
+});
+
+ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
+
+// Open the OS file manager at the folder holding the snippet data file, so the
+// user can back it up, share it, or drop another library in. We open the folder
+// directly with shell.openPath rather than showItemInFolder("...select the
+// file..."): the latter fails on some shells (e.g. ExplorerPatcher) with a
+// "location is not available" dialog, while openPath is reliable.
+ipcMain.handle('reveal-data', async () => {
+  try {
+    const dir = path.dirname(store.dbPath());
+    fs.mkdirSync(dir, { recursive: true }); // ensure it exists before opening
+    const err = await shell.openPath(dir);  // '' on success, else an error message
+    if (err) { console.error('[main] reveal-data openPath:', err); return false; }
+    return true;
+  } catch (err) {
+    console.error('[main] reveal-data failed:', err && err.message);
+    return false;
+  }
+});
+
+// --- fill-in forms ---
+ipcMain.handle('submit-fillin', async (_e, values) => {
+  const p = pendingFill; pendingFill = null;
+  hidePopup(fillWindow);
+  if (!p) return false;
+  const { text, caretLeft } = engine.composeFill(p.template, values || {});
+  await injectToTarget(p.handle, text, caretLeft);
+  const abbrevLen = (p.snippet.abbreviation || '').length;
+  bumpStats(p.snippet.id, Math.max(0, text.length - abbrevLen));
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('expanded', {
+      abbreviation: p.snippet.abbreviation, label: p.snippet.label, id: p.snippet.id,
+      groupId: p.gid, playSound: !!data.settings.playSound
+    });
+  }
+  return true;
+});
+ipcMain.handle('cancel-fillin', () => { pendingFill = null; hidePopup(fillWindow); return true; });
+
+// --- quick-search popup ---
+ipcMain.handle('insert-snippet', async (_e, snippetId) => {
+  const t = searchTarget; searchTarget = null;
+  searchArmed = false;
+  hidePopup(searchWindow);
+  const found = findSnippet(snippetId);
+  if (!found) return false;
+  const { text, caretLeft } = engine.composeFill(found.snip.expansion || '', {}); // fields -> defaults
+  await injectToTarget(t, text, caretLeft);
+  bumpStats(snippetId, Math.max(0, text.length - (found.snip.abbreviation || '').length));
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('expanded', {
+      abbreviation: found.snip.abbreviation, label: found.snip.label, id: snippetId,
+      groupId: found.gid, playSound: !!data.settings.playSound
+    });
+  }
+  return true;
+});
+ipcMain.handle('close-search', () => { searchTarget = null; searchArmed = false; hidePopup(searchWindow); return true; });
+
+ipcMain.handle('export-library', async () => {
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export snippets',
+    defaultPath: 'my-snippets.snippy',
+    filters: [{ name: 'Snippy Library', extensions: ['snippy', 'json'] }]
+  });
+  if (res.canceled || !res.filePath) return { canceled: true };
+  const payload = {
+    app: 'snippy', format: 'snippy-library', version: store.DB_VERSION,
+    exportedAt: new Date().toISOString(), groups: data.groups
+  };
+  fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), 'utf8');
+  return { canceled: false, path: res.filePath, count: data.groups.reduce((n, g) => n + g.snippets.length, 0) };
+});
+
+ipcMain.handle('import-library', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Import snippets',
+    properties: ['openFile'],
+    filters: [
+      { name: 'All supported', extensions: ['snippy', 'json', 'csv', 'yml', 'yaml'] },
+      { name: 'Snippy / JSON', extensions: ['snippy', 'json'] },
+      { name: 'CSV (TextExpander, aText, generic)', extensions: ['csv'] },
+      { name: 'Espanso config', extensions: ['yml', 'yaml'] }
+    ]
+  });
+  if (res.canceled || !res.filePaths[0]) return { canceled: true };
+  const filePath = res.filePaths[0];
+  const ext = path.extname(filePath).toLowerCase();
+  let raw;
+  try { raw = fs.readFileSync(filePath, 'utf8'); }
+  catch { return { canceled: false, error: 'Could not read that file.' }; }
+
+  let incomingGroups = [];
+  if (ext === '.csv') {
+    const snippets = csvToSnippets(raw);
+    if (!snippets.length) return { canceled: false, error: 'No snippets found in that CSV. Expecting an abbreviation column and an expansion column.' };
+    incomingGroups = [{ name: 'Imported (CSV)', snippets }];
+  } else if (ext === '.yml' || ext === '.yaml') {
+    const snippets = espansoToSnippets(raw);
+    if (!snippets.length) return { canceled: false, error: 'No matches found in that Espanso file.' };
+    incomingGroups = [{ name: 'Imported (Espanso)', snippets }];
+  } else {
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch { return { canceled: false, error: 'That file is not valid JSON.' }; }
+    // Accept: {groups:[...]}, array of groups, {snippets:[...]}, or array of snippets
+    if (Array.isArray(parsed)) {
+      incomingGroups = parsed.length && parsed[0] && Array.isArray(parsed[0].snippets)
+        ? parsed : [{ name: 'Imported', snippets: parsed }];
+    } else if (parsed && Array.isArray(parsed.groups)) {
+      incomingGroups = parsed.groups;
+    } else if (parsed && Array.isArray(parsed.snippets)) {
+      incomingGroups = [{ name: 'Imported', snippets: parsed.snippets }];
+    } else {
+      return { canceled: false, error: "That file doesn't look like a Snippy library." };
+    }
+  }
+
+  // Regenerate ids so imports never collide with existing data
+  const fresh = incomingGroups.map((g) => ({
+    id: store.newId('g'),
+    name: String(g.name || 'Imported') ,
+    enabled: g.enabled !== false,
+    snippets: (g.snippets || []).map((s) => ({ ...s, id: store.newId() }))
+  }));
+  data.groups = data.groups.concat(fresh);
+  data = store.normalize(data);
+  store.save(data);
+  applyAll();
+  notifyRenderer();
+  const count = fresh.reduce((n, g) => n + g.snippets.length, 0);
+  return { canceled: false, groups: fresh.length, count };
+});

@@ -1,0 +1,67 @@
+import React, { useEffect, useRef, useState } from 'react';
+
+// Frameless popup: collects {field:...} values, then main composes + injects
+// the finished snippet into the app the user was typing in.
+export default function FillInForm() {
+  const [fields, setFields] = useState([]);
+  const [label, setLabel] = useState('');
+  const [values, setValues] = useState({});
+  const firstRef = useRef(null);
+
+  useEffect(() => {
+    const off = window.api.onFillInShow((p) => {
+      const f = p.fields || [];
+      setFields(f);
+      setLabel(p.label || '');
+      const init = {};
+      f.forEach((x) => { init[x.key] = x.def || ''; });
+      setValues(init);
+      setTimeout(() => { if (firstRef.current) { firstRef.current.focus(); firstRef.current.select && firstRef.current.select(); } }, 30);
+    });
+    return off;
+  }, []);
+
+  function submit() { window.api.submitFillIn(values); }
+  function cancel() { window.api.cancelFillIn(); }
+
+  function onKeyDown(e) {
+    if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+    // Enter submits, except inside a multi-line textarea (Ctrl+Enter there).
+    if (e.key === 'Enter') {
+      const isArea = e.target.tagName === 'TEXTAREA';
+      if (!isArea || e.ctrlKey || e.metaKey) { e.preventDefault(); submit(); }
+    }
+  }
+
+  const set = (key, v) => setValues((prev) => ({ ...prev, [key]: v }));
+
+  return (
+    <div className="popup-root fillin theme-dark" onKeyDown={onKeyDown}>
+      <div className="popup-head">
+        <span className="popup-title">Fill in{label ? `: ${label}` : ''}</span>
+        <button className="iconbtn" onClick={cancel} title="Cancel (Esc)">✕</button>
+      </div>
+      <div className="popup-body">
+        {fields.length === 0 && <p className="dim small">No fields.</p>}
+        {fields.map((f, i) => (
+          <div className="field" key={f.key}>
+            <label>{f.label}</label>
+            {f.multiline ? (
+              <textarea ref={i === 0 ? firstRef : null} rows={3} value={values[f.key] || ''}
+                        onChange={(e) => set(f.key, e.target.value)} />
+            ) : (
+              <input ref={i === 0 ? firstRef : null} value={values[f.key] || ''}
+                     onChange={(e) => set(f.key, e.target.value)} />
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="popup-foot">
+        <span className="dim small">Enter to insert · Esc to cancel</span>
+        <div className="spacer" />
+        <button className="btn sm" onClick={cancel}>Cancel</button>
+        <button className="btn primary sm" onClick={submit}>Insert</button>
+      </div>
+    </div>
+  );
+}

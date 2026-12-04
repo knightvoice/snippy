@@ -1,0 +1,12 @@
+node_modules/
+renderer/dist/
+dist/
+dist-installer/
+assets/icon.png
+assets/icon.ico
+assets/icon.icns
+*.log
+.DS_Store
+
+# personal snippet exports
+*.snippy
