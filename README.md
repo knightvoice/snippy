@@ -2,7 +2,7 @@
 
 A cross-platform **text expander** — type a short abbreviation anywhere and it expands into a
 longer snippet. Built with Electron + React. It's an original app; its mechanics are modeled on
-a reverse-engineering study of TextExpander (see [`ARCHITECTURE-NOTES.md`](ARCHITECTURE-NOTES.md)).
+ TextExpander (see [`ARCHITECTURE-NOTES.md`](ARCHITECTURE-NOTES.md)).
 
 ## Features
 
