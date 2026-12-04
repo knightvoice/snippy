@@ -5,6 +5,7 @@ const store = require('./store');
 const engine = require('./engine');
 const injector = require('./injector');
 const activeapp = require('./activeapp');
+const { autoUpdater } = require('electron-updater');
 
 // Allow the renderer's expansion "beep" to play without a user gesture.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -30,8 +31,32 @@ function publicData() {
     groups: data.groups,
     stats: data.stats || store.emptyStats(),
     platform: process.platform,
-    injectionSupported: injector.supported
+    injectionSupported: injector.supported,
+    version: app.getVersion()
   };
+}
+
+// --- auto-update (electron-updater reading GitHub Releases) ---
+let updateState = { status: 'idle' }; // idle|checking|none|downloading|downloaded|error|dev
+function sendUpdate(state) {
+  updateState = state;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update-status', state);
+}
+function setupUpdater() {
+  autoUpdater.autoDownload = true;          // fetch the update as soon as one is found
+  autoUpdater.autoInstallOnAppQuit = true;  // ...and install it when the app next quits
+  autoUpdater.on('checking-for-update', () => sendUpdate({ status: 'checking' }));
+  autoUpdater.on('update-available', (info) => sendUpdate({ status: 'downloading', version: info && info.version, percent: 0 }));
+  autoUpdater.on('update-not-available', () => sendUpdate({ status: 'none' }));
+  autoUpdater.on('download-progress', (p) => sendUpdate({ status: 'downloading', percent: Math.round((p && p.percent) || 0) }));
+  autoUpdater.on('update-downloaded', (info) => sendUpdate({ status: 'downloaded', version: info && info.version }));
+  autoUpdater.on('error', (err) => sendUpdate({ status: 'error', message: (err && err.message) || String(err) }));
+}
+function checkForUpdates() {
+  // The updater only works in the packaged app (it reads the bundled feed URL).
+  if (!app.isPackaged) { sendUpdate({ status: 'dev' }); return; }
+  try { autoUpdater.checkForUpdates(); }
+  catch (e) { sendUpdate({ status: 'error', message: e.message }); }
 }
 
 // --- usage stats ---
@@ -268,6 +293,8 @@ if (!app.requestSingleInstanceLock()) {
     createTray();
     createWindow({ show: !process.argv.includes('--hidden') });
     applyAll();
+    setupUpdater();
+    if (data.settings.autoUpdate) setTimeout(() => checkForUpdates(), 4000);
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   });
 }
@@ -300,6 +327,15 @@ ipcMain.handle('copy-text', (_e, text) => {
 });
 
 ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
+
+// --- updates ---
+ipcMain.handle('check-for-updates', () => { checkForUpdates(); return updateState; });
+ipcMain.handle('get-update-state', () => updateState);
+ipcMain.handle('install-update', () => {
+  try { quitting = true; autoUpdater.quitAndInstall(); }
+  catch (e) { console.error('[update] install failed:', e && e.message); }
+  return true;
+});
 
 // Open the OS file manager at the folder holding the snippet data file, so the
 // user can back it up, share it, or drop another library in. We open the folder

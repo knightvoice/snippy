@@ -1,6 +1,6 @@
 {
   "name": "snippy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Snippy — a cross-platform text expander (Electron + React). Original app, mechanics modeled on TextExpander.",
   "main": "electron/main.js",
   "author": "Snippy",
@@ -18,6 +18,13 @@
     "appId": "com.snippy.textexpander",
     "productName": "Snippy",
     "npmRebuild": false,
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "knightvoice",
+        "repo": "snippy"
+      }
+    ],
     "directories": {
       "output": "dist-installer"
     },
@@ -64,6 +71,7 @@
     }
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "koffi": "^2.9.0",
     "uiohook-napi": "^1.5.4"
   },

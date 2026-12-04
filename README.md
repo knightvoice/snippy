@@ -154,6 +154,26 @@ No Mac handy? A GitHub Actions `macos-latest` runner can build the `.dmg` in CI.
   `backups` subfolder of the data folder (throttled; the newest 8 are kept), so a bad
   edit or crash can't wipe your snippets. Open the folder from Preferences ▸ My Snippets.
 
+### Auto-update
+
+The installed app checks GitHub Releases for a newer version (Preferences ▸ Updates has a
+**Check for updates** button, and it also checks on launch) and, on Windows, downloads and
+installs it via [`electron-updater`](https://www.electron.build/auto-update). macOS updates
+require a signed app, so there it only notifies.
+
+**Cutting a release** (this is all it takes to push an update to everyone):
+
+```powershell
+# bump "version" in package.json, commit, then:
+git tag v0.1.2
+git push origin v0.1.2
+```
+
+The tag triggers the CI workflow, which builds the installers and publishes them to a
+GitHub Release — including the `latest.yml` metadata the updater reads. Installed apps pick
+it up on their next check. A manual (untagged) workflow run just uploads artifacts for
+testing and publishes nothing.
+
 ## Project layout
 
 ```

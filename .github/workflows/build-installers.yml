@@ -1,9 +1,9 @@
 name: Build installers
 
-# Builds the Windows (.exe) and macOS (.dmg) installers in the cloud.
-# Run it manually from the Actions tab (workflow_dispatch) or by pushing a
-# version tag like v0.1.0. Installers are uploaded as downloadable artifacts;
-# a tag push also attaches them to a GitHub Release.
+# Manual run (workflow_dispatch): builds the .exe and .dmg and uploads them as
+# artifacts for testing — nothing is published.
+# Tag push (v*): builds AND publishes them to a GitHub Release, including the
+# latest.yml / blockmap metadata that the in-app auto-updater reads.
 
 on:
   workflow_dispatch:
@@ -18,14 +18,16 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            script: dist:mac
-            artifact: Snippy-macOS-dmg
+            flags: --mac dmg
+            artifact: Snippy-macOS
             glob: dist-installer/*.dmg
           - os: windows-latest
-            script: dist
-            artifact: Snippy-Windows-installer
+            flags: --win nsis
+            artifact: Snippy-Windows
             glob: dist-installer/*.exe
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write   # lets electron-builder create the Release on a tag
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,10 +41,24 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Decide publish policy
+        id: pub
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "policy=always" >> "$GITHUB_OUTPUT"
+          else
+            echo "policy=never" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build installer
-        run: npm run ${{ matrix.script }}
+        shell: bash
+        run: |
+          npm run icon
+          npm run build:renderer
+          npx electron-builder ${{ matrix.flags }} --publish ${{ steps.pub.outputs.policy }}
         env:
-          # Build unsigned — no Apple Developer certificate is used in CI.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - name: Upload installer artifact
@@ -51,21 +67,3 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.glob }}
           if-no-files-found: error
-
-  release:
-    name: Attach installers to Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Publish Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/**/*

@@ -10,6 +10,15 @@ contextBridge.exposeInMainWorld('api', {
   copyText: (text) => ipcRenderer.invoke('copy-text', text),
   revealData: () => ipcRenderer.invoke('reveal-data'),
   setTestMode: (on) => ipcRenderer.invoke('set-test-mode', on),
+  // updates
+  checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
+  installUpdate: () => ipcRenderer.invoke('install-update'),
+  onUpdateStatus: (cb) => {
+    const h = (_e, s) => cb(s);
+    ipcRenderer.on('update-status', h);
+    return () => ipcRenderer.removeListener('update-status', h);
+  },
   // fill-in forms
   submitFillIn: (values) => ipcRenderer.invoke('submit-fillin', values),
   cancelFillIn: () => ipcRenderer.invoke('cancel-fillin'),

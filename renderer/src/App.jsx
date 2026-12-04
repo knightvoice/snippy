@@ -39,6 +39,7 @@ function sortSnippets(list, sortBy) {
 export default function App() {
   const [data, setData] = useState({ settings: {}, groups: [], stats: {} });
   const [platform, setPlatform] = useState('');
+  const [version, setVersion] = useState('');
   const [injectionSupported, setInjectionSupported] = useState(true);
   const [sel, setSel] = useState({ groupId: null, snippetId: null });
   const [draft, setDraft] = useState(null);
@@ -98,6 +99,7 @@ export default function App() {
     setData({ settings: d.settings || {}, groups: d.groups || [], stats: d.stats || {} });
     setPlatform(d.platform || '');
     setInjectionSupported(!!d.injectionSupported);
+    if (d.version) setVersion(d.version);
   }
 
   function showToast(msg) {
@@ -507,7 +509,7 @@ export default function App() {
       {toast && <div className="toast">{toast}</div>}
 
       {showPrefs && (
-        <Preferences settings={settings} platform={platform} onChange={setSetting} onClose={() => setShowPrefs(false)} />
+        <Preferences settings={settings} platform={platform} version={version} onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
       {showAbout && <About onClose={() => setShowAbout(false)} />}
       {showShortcuts && <Shortcuts onClose={() => setShowShortcuts(false)} />}
@@ -565,13 +567,35 @@ function GroupBlock({ group, sortBy, filter, selectedId, onSelect, onRename, onT
   );
 }
 
-function Preferences({ settings, platform, onChange, onClose }) {
+function updateMessage(u) {
+  switch (u && u.status) {
+    case 'checking': return 'Checking GitHub for a newer version…';
+    case 'none': return 'You’re on the latest version. 🎉';
+    case 'downloading': return `Downloading update${u.version ? ' v' + u.version : ''}… ${u.percent != null ? u.percent + '%' : ''}`;
+    case 'downloaded': return `Update v${u.version} downloaded — restart to install it.`;
+    case 'dev': return 'Updates only work in the installed app (not while running from source).';
+    case 'error': return 'Update check failed: ' + (u.message || 'unknown error');
+    default: return 'Snippy checks GitHub Releases and can update itself.';
+  }
+}
+
+function Preferences({ settings, platform, version, onChange, onClose }) {
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
   const [loadingApps, setLoadingApps] = useState(false);
   const [pick, setPick] = useState('');
+  const [upd, setUpd] = useState({ status: 'idle' });
   const appList = settings.appList || [];
   const scope = settings.appScope || 'all';
+
+  useEffect(() => {
+    let off;
+    (async () => { try { setUpd(await window.api.getUpdateState()); } catch {} })();
+    off = window.api.onUpdateStatus((s) => setUpd(s));
+    return () => { off && off(); };
+  }, []);
+  const checkUpdates = () => { setUpd({ status: 'checking' }); window.api.checkForUpdates(); };
+  const updBusy = upd.status === 'checking' || upd.status === 'downloading';
 
   async function scan() {
     setLoadingApps(true);
@@ -678,6 +702,24 @@ function Preferences({ settings, platform, onChange, onClose }) {
         <label className="pref-row">
           <span>Start hidden in the tray <small className="dim">(when launched at login)</small></span>
           <Toggle small on={!!settings.startHidden} onChange={() => onChange({ startHidden: !settings.startHidden })} />
+        </label>
+      </section>
+
+      <section className="pref-sec">
+        <h3>Updates</h3>
+        <div className="pref-row">
+          <span>Current version <small className="dim">v{version || '—'}</small></span>
+          <button className="btn sm" onClick={checkUpdates} disabled={updBusy}>
+            {upd.status === 'checking' ? 'Checking…' : 'Check for updates'}
+          </button>
+        </div>
+        <p className="dim small">{updateMessage(upd)}</p>
+        {upd.status === 'downloaded' && (
+          <button className="btn primary" onClick={() => window.api.installUpdate()}>Restart &amp; install v{upd.version}</button>
+        )}
+        <label className="pref-row">
+          <span>Check for updates automatically on launch</span>
+          <Toggle small on={settings.autoUpdate !== false} onChange={() => onChange({ autoUpdate: settings.autoUpdate === false })} />
         </label>
       </section>
 

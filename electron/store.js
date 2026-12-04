@@ -58,7 +58,8 @@ const DEFAULT_SETTINGS = {
   hotkeySearch: '',        // global hotkey to open the quick-search popup
   counter: 0,              // persistent value for the {counter} macro
   launchAtLogin: false,    // start Snippy when you log in to Windows
-  startHidden: false       // when launched at login, start hidden in the tray
+  startHidden: false,      // when launched at login, start hidden in the tray
+  autoUpdate: true         // check GitHub for a newer version on launch
 };
 
 function emptyStats() {
