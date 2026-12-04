@@ -204,19 +204,30 @@ class Engine {
   setGroups(groups) {
     this.groups = groups || [];
     this.byAbbrev = new Map();
-    // Groups are consulted top-to-bottom and snippets within a group in order.
-    // If the same abbreviation is enabled in two places, the FIRST one wins
-    // (the topmost group / uppermost snippet), so a conflict resolves to the
-    // entry that sits above the others in the list.
+    // Groups form a tree (via parentId). We walk it in display order — each
+    // group's own snippets, then its children (depth-first) — so "topmost in
+    // the list wins" for a duplicate abbreviation. A disabled group skips its
+    // whole subtree. A parentId that points nowhere is treated as top-level.
+    const ids = new Set(this.groups.map((g) => g.id));
+    const byParent = new Map();
     for (const g of this.groups) {
-      if (g.enabled === false) continue;
-      for (const s of (g.snippets || [])) {
-        if (!s.abbreviation) continue;
-        const key = s.abbreviation.toLowerCase();
-        if (this.byAbbrev.has(key)) continue; // keep the first (topmost) match
-        this.byAbbrev.set(key, { snip: s, gid: g.id, abbr: s.abbreviation });
-      }
+      const key = (g.parentId && ids.has(g.parentId)) ? g.parentId : '';
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key).push(g);
     }
+    const visit = (parentKey) => {
+      for (const g of (byParent.get(parentKey) || [])) {
+        if (g.enabled === false) continue; // skip this group and everything under it
+        for (const s of (g.snippets || [])) {
+          if (!s.abbreviation) continue;
+          const key = s.abbreviation.toLowerCase();
+          if (this.byAbbrev.has(key)) continue; // keep the first (topmost) match
+          this.byAbbrev.set(key, { snip: s, gid: g.id, abbr: s.abbreviation });
+        }
+        visit(g.id);
+      }
+    };
+    visit('');
     this.buffer = '';
   }
 

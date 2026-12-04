@@ -1,6 +1,6 @@
 {
   "name": "snippy",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Snippy — a cross-platform text expander (Electron + React). Original app, mechanics modeled on TextExpander.",
   "main": "electron/main.js",
   "author": "Snippy",

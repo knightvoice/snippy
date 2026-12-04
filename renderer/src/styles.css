@@ -285,6 +285,15 @@ body.popup { background: transparent; }
 .folder-btn { display: inline-flex; align-items: center; gap: 8px; }
 .folder-ic { font-size: 15px; line-height: 1; }
 
+/* Nested groups (folders) + per-group tools */
+.group-tools { display: inline-flex; align-items: center; gap: 0; opacity: 0; transition: opacity .12s; }
+.group-head:hover .group-tools { opacity: 1; }
+.group-head .iconbtn { font-size: 12px; padding: 2px 3px; }
+.iconbtn:disabled { opacity: .3; cursor: default; }
+.group-folder-ic { opacity: .75; }
+.subgroups { margin-left: 10px; padding-left: 8px; border-left: 1px solid var(--line); margin-top: 2px; }
+.group.nested { margin-bottom: 2px; }
+
 /* Opening splash — logo fades in centered, then the overlay fades away. */
 .intro-splash {
   position: fixed; inset: 0; z-index: 500;

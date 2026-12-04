@@ -53,6 +53,7 @@ export default function App() {
   const [showMacros, setShowMacros] = useState(false);
   const [intro, setIntro] = useState(true);          // opening splash
   const [introLeaving, setIntroLeaving] = useState(false);
+  const [confirmGid, setConfirmGid] = useState(null); // group pending delete confirmation
   const [testHit, setTestHit] = useState(null);
   const [lastExpanded, setLastExpanded] = useState(null); // { id, groupId }
   const [saveState, setSaveState] = useState('idle'); // 'idle' | 'saving' | 'saved'
@@ -177,12 +178,13 @@ export default function App() {
   }
 
   // --- group ops ---
-  function addGroup() {
+  function addGroup(parentId) {
+    const pid = typeof parentId === 'string' ? parentId : null; // menu/footer pass an event
     recordDiscrete();
-    const g = { id: localId('g'), name: 'New Group', enabled: true, snippets: [] };
+    const g = { id: localId('g'), name: pid ? 'New Subfolder' : 'New Group', enabled: true, parentId: pid, snippets: [] };
     commit({ ...data, groups: [...groups, g] });
     setSel({ groupId: g.id, snippetId: null });
-    showToast('Group added');
+    showToast(pid ? 'Subfolder added' : 'Group added');
   }
   function renameGroup(gid, name) {
     recordDiscrete();
@@ -192,13 +194,74 @@ export default function App() {
     recordDiscrete();
     commit({ ...data, groups: groups.map((g) => (g.id === gid ? { ...g, enabled: !g.enabled } : g)) });
   }
-  function deleteGroup(gid) {
-    const idx = groups.findIndex((g) => g.id === gid);
-    if (idx < 0) return;
+  // Move a group up/down among its siblings (same parent). This also decides
+  // which one wins when two groups share an abbreviation — topmost wins.
+  function moveGroup(gid, dir) {
+    const g = groups.find((x) => x.id === gid);
+    if (!g) return;
+    const pid = g.parentId || null;
+    const siblings = groups.filter((x) => (x.parentId || null) === pid);
+    const sIdx = siblings.findIndex((x) => x.id === gid);
+    const other = siblings[sIdx + (dir === 'up' ? -1 : 1)];
+    if (!other) return; // already at the top/bottom of its level
     recordDiscrete();
-    commit({ ...data, groups: groups.filter((g) => g.id !== gid) });
-    if (sel.groupId === gid) setSel({ groupId: null, snippetId: null });
+    const arr = [...groups];
+    const i = arr.findIndex((x) => x.id === g.id);
+    const j = arr.findIndex((x) => x.id === other.id);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+    commit({ ...data, groups: arr });
+  }
+
+  // All groups nested under gid (any depth), including gid itself.
+  function groupDescendants(gid) {
+    const ids = new Set([gid]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const g of groups) {
+        if (g.parentId && ids.has(g.parentId) && !ids.has(g.id)) { ids.add(g.id); added = true; }
+      }
+    }
+    return ids;
+  }
+
+  function doDeleteGroup(gid) {
+    if (groups.findIndex((g) => g.id === gid) < 0) return;
+    recordDiscrete();
+    const ids = groupDescendants(gid);
+    commit({ ...data, groups: groups.filter((g) => !ids.has(g.id)) });
+    if (ids.has(sel.groupId)) setSel({ groupId: null, snippetId: null });
     showToast('Group deleted — Ctrl+Z to restore');
+  }
+
+  // Groups ask for confirmation first (snippets delete immediately).
+  function deleteGroup(gid) { setConfirmGid(gid); }
+
+  // Render the group tree for a given parent, depth-first.
+  function renderGroups(parentId, depth) {
+    const ids = new Set(groups.map((g) => g.id));
+    const kids = groups.filter((g) => {
+      const pid = (g.parentId && ids.has(g.parentId)) ? g.parentId : null;
+      return pid === (parentId || null);
+    });
+    return kids.map((g, i) => (
+      <GroupBlock
+        key={g.id} group={g} depth={depth} sortBy={settings.sortBy} filter={filter}
+        selectedId={sel.snippetId}
+        canMoveUp={i > 0} canMoveDown={i < kids.length - 1}
+        onMoveUp={() => moveGroup(g.id, 'up')}
+        onMoveDown={() => moveGroup(g.id, 'down')}
+        onAddSubfolder={() => addGroup(g.id)}
+        onSelect={(s) => selectSnippet(g.id, s)}
+        onRename={(name) => renameGroup(g.id, name)}
+        onToggle={() => toggleGroup(g.id)}
+        onDelete={() => deleteGroup(g.id)}
+        onAdd={() => addSnippets(g.id, 1)}
+        onPickGroup={() => setSel({ groupId: g.id, snippetId: sel.snippetId })}
+      >
+        {renderGroups(g.id, depth + 1)}
+      </GroupBlock>
+    ));
   }
 
   // --- snippet ops ---
@@ -440,18 +503,7 @@ export default function App() {
           </div>
           <div className="grouplist">
             {groups.length === 0 && <div className="empty">No groups yet. File ▸ New Group.</div>}
-            {groups.map((g) => (
-              <GroupBlock
-                key={g.id} group={g} sortBy={settings.sortBy} filter={filter}
-                selectedId={sel.snippetId}
-                onSelect={(s) => selectSnippet(g.id, s)}
-                onRename={(name) => renameGroup(g.id, name)}
-                onToggle={() => toggleGroup(g.id)}
-                onDelete={() => deleteGroup(g.id)}
-                onAdd={() => addSnippets(g.id, 1)}
-                onPickGroup={() => setSel({ groupId: g.id, snippetId: sel.snippetId })}
-              />
-            ))}
+            {renderGroups(null, 0)}
           </div>
           <div className="sidebar-foot">
             <button className="linkbtn" onClick={addGroup}>+ New group</button>
@@ -511,16 +563,32 @@ export default function App() {
       {showPrefs && (
         <Preferences settings={settings} platform={platform} version={version} onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
-      {showAbout && <About onClose={() => setShowAbout(false)} />}
+      {showAbout && <About onClose={() => setShowAbout(false)} version={version} />}
       {showShortcuts && <Shortcuts onClose={() => setShowShortcuts(false)} />}
       {showTest && <TestPage hit={testHit} enabled={!!settings.enabled} onClose={() => setShowTest(false)} />}
       {showStats && <Stats stats={data.stats || {}} groups={groups} onClose={() => setShowStats(false)} />}
       {showMacros && <Macros onClose={() => setShowMacros(false)} />}
+      {confirmGid && (() => {
+        const g = groups.find((x) => x.id === confirmGid);
+        const subCount = groups.filter((x) => x.parentId === confirmGid).length;
+        return (
+          <Modal title="Delete group?" onClose={() => setConfirmGid(null)}>
+            <p>Are you sure you want to delete <strong>{g ? g.name : 'this group'}</strong>
+               {subCount ? ` and its ${subCount} subfolder${subCount === 1 ? '' : 's'}` : ''}?</p>
+            <p className="dim small">Its snippets{subCount ? ' and everything nested inside' : ''} will be removed too. You can undo with Ctrl+Z.</p>
+            <div className="form-actions">
+              <button className="btn" onClick={() => setConfirmGid(null)}>Cancel</button>
+              <div className="spacer" />
+              <button className="btn danger" onClick={() => { const id = confirmGid; setConfirmGid(null); doDeleteGroup(id); }}>Delete group</button>
+            </div>
+          </Modal>
+        );
+      })()}
     </div>
   );
 }
 
-function GroupBlock({ group, sortBy, filter, selectedId, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
+function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, canMoveUp, canMoveDown, onMoveUp, onMoveDown, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
   const [collapsed, setCollapsed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(group.name);
@@ -532,10 +600,11 @@ function GroupBlock({ group, sortBy, filter, selectedId, onSelect, onRename, onT
     (s.abbreviation || '').toLowerCase().includes(q) ||
     (s.label || '').toLowerCase().includes(q) ||
     (s.expansion || '').toLowerCase().includes(q));
-  if (q && snippets.length === 0) return null;
+
+  const hasChildren = React.Children.count(children) > 0;
 
   return (
-    <div className={`group ${group.enabled === false ? 'disabled' : ''}`}>
+    <div className={`group ${group.enabled === false ? 'disabled' : ''} ${depth ? 'nested' : ''}`}>
       <div className="group-head" onClick={onPickGroup}>
         <button className="caret" onClick={(e) => { e.stopPropagation(); setCollapsed(!collapsed); }}>{collapsed ? '▸' : '▾'}</button>
         {editing ? (
@@ -545,23 +614,33 @@ function GroupBlock({ group, sortBy, filter, selectedId, onSelect, onRename, onT
                  onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { setName(group.name); setEditing(false); } }}
                  onClick={(e) => e.stopPropagation()} />
         ) : (
-          <span className="group-name" onDoubleClick={(e) => { e.stopPropagation(); setEditing(true); }} title="Double-click to rename">{group.name}</span>
+          <span className="group-name" onDoubleClick={(e) => { e.stopPropagation(); setEditing(true); }} title="Double-click to rename">
+            {depth > 0 && <span className="group-folder-ic" aria-hidden="true">🗀 </span>}{group.name}
+          </span>
         )}
         <span className="group-count">{(group.snippets || []).length}</span>
-        <Toggle small on={group.enabled !== false} onChange={(e) => { onToggle(); }} stop />
-        <button className="iconbtn" title="Add snippet" onClick={(e) => { e.stopPropagation(); onAdd(); }}>＋</button>
-        <button className="iconbtn danger" title="Delete group" onClick={(e) => { e.stopPropagation(); onDelete(); }}>🗑</button>
+        <Toggle small on={group.enabled !== false} onChange={() => { onToggle(); }} stop />
+        <span className="group-tools">
+          <button className="iconbtn" title="Move up" disabled={!canMoveUp} onClick={(e) => { e.stopPropagation(); onMoveUp(); }}>↑</button>
+          <button className="iconbtn" title="Move down" disabled={!canMoveDown} onClick={(e) => { e.stopPropagation(); onMoveDown(); }}>↓</button>
+          <button className="iconbtn" title="Add subfolder" onClick={(e) => { e.stopPropagation(); onAddSubfolder(); }}>🗀</button>
+          <button className="iconbtn" title="Add snippet" onClick={(e) => { e.stopPropagation(); onAdd(); }}>＋</button>
+          <button className="iconbtn danger" title="Delete group" onClick={(e) => { e.stopPropagation(); onDelete(); }}>🗑</button>
+        </span>
       </div>
       {!collapsed && (
-        <ul className="list">
-          {snippets.length === 0 && <li className="empty small">No snippets</li>}
-          {snippets.map((s) => (
-            <li key={s.id} className={`row ${s.id === selectedId ? 'active' : ''}`} onClick={() => onSelect(s)}>
-              <code className="abbr">{s.abbreviation || '—'}</code>
-              <span className="label">{s.label || (s.expansion || '').slice(0, 40) || 'untitled'}</span>
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul className="list">
+            {snippets.length === 0 && <li className="empty small">No snippets</li>}
+            {snippets.map((s) => (
+              <li key={s.id} className={`row ${s.id === selectedId ? 'active' : ''}`} onClick={() => onSelect(s)}>
+                <code className="abbr">{s.abbreviation || '—'}</code>
+                <span className="label">{s.label || (s.expansion || '').slice(0, 40) || 'untitled'}</span>
+              </li>
+            ))}
+          </ul>
+          {hasChildren && <div className="subgroups">{children}</div>}
+        </>
       )}
     </div>
   );
@@ -734,13 +813,13 @@ function Preferences({ settings, platform, version, onChange, onClose }) {
   );
 }
 
-function About({ onClose }) {
+function About({ onClose, version }) {
   return (
     <Modal title="About Snippy" onClose={onClose}>
       <div className="about">
         <div className="about-logo">»</div>
         <h2>Snippy</h2>
-        <p className="dim">Version 0.1.0</p>
+        <p className="dim">Version {version || '0.1.2'}</p>
         <p>
           Snippy is a <b>text expander</b>. You give short abbreviations (like <code>;sig</code>)
           their own longer text, and whenever you type that abbreviation in any app, Snippy
