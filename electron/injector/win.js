@@ -1,5 +1,5 @@
 // Windows keystroke injector using Win32 SendInput via koffi FFI.
-// This is the same OS API TextExpander's inputhelper.exe uses.
+// SendInput is the standard Win32 way to synthesize keyboard input.
 const koffi = require('koffi');
 
 const user32 = koffi.load('user32.dll');

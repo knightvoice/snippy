@@ -57,6 +57,11 @@ export default function App() {
   const [testHit, setTestHit] = useState(null);
   const [lastExpanded, setLastExpanded] = useState(null); // { id, groupId }
   const [saveState, setSaveState] = useState('idle'); // 'idle' | 'saving' | 'saved'
+  const [draggingId, setDraggingId] = useState(null); // group being drag-reordered
+  const [sidebarW, setSidebarW] = useState(340);      // resizable snippet-list width
+  const [resizing, setResizing] = useState(false);
+  const sidebarWRef = useRef(340);
+  sidebarWRef.current = sidebarW;
   const showTestRef = useRef(false);
   showTestRef.current = showTest;
   const undoStack = useRef([]);
@@ -72,6 +77,8 @@ export default function App() {
   selRef.current = sel;
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const showPrefsRef = useRef(false);
+  showPrefsRef.current = showPrefs;
   // unified-undo bookkeeping
   const lastEditAt = useRef(null);
   const lastEditKey = useRef(null);
@@ -82,7 +89,7 @@ export default function App() {
   const theme = settings.theme === 'light' ? 'light' : 'dark';
 
   useEffect(() => {
-    let offData, offExp;
+    let offData, offExp, offUpd;
     window.api.getData().then(apply);
     offData = window.api.onDataChanged(apply);
     offExp = window.api.onExpanded((info) => {
@@ -92,8 +99,24 @@ export default function App() {
       if (showTestRef.current) setTestHit({ abbreviation: info.abbreviation, at: Date.now() });
       else showToast(`Expanded “${info.abbreviation}”`);
     });
-    return () => { offData && offData(); offExp && offExp(); };
+    // Update progress is shown in Preferences when it's open; otherwise (e.g. the
+    // File ▸ Check for updates item) surface it as a toast. A downloaded update
+    // is announced by a native dialog from the main process.
+    offUpd = window.api.onUpdateStatus((s) => {
+      if (!s || showPrefsRef.current) return;
+      if (s.status === 'checking') showToast('Checking for updates…');
+      else if (s.status === 'none') showToast('You’re on the latest version 🎉');
+      else if (s.status === 'error') showToast('Update check failed');
+      else if (s.status === 'dev') showToast('Updates only work in the installed app');
+    });
+    return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); };
   }, []);
+
+  // keep the resizable sidebar width in sync with the saved setting
+  useEffect(() => {
+    const w = data.settings && data.settings.sidebarWidth;
+    if (w && !resizing) setSidebarW(w);
+  }, [data.settings && data.settings.sidebarWidth]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function apply(d) {
     if (!d) return;
@@ -194,22 +217,56 @@ export default function App() {
     recordDiscrete();
     commit({ ...data, groups: groups.map((g) => (g.id === gid ? { ...g, enabled: !g.enabled } : g)) });
   }
-  // Move a group up/down among its siblings (same parent). This also decides
-  // which one wins when two groups share an abbreviation — topmost wins.
-  function moveGroup(gid, dir) {
-    const g = groups.find((x) => x.id === gid);
-    if (!g) return;
-    const pid = g.parentId || null;
-    const siblings = groups.filter((x) => (x.parentId || null) === pid);
-    const sIdx = siblings.findIndex((x) => x.id === gid);
-    const other = siblings[sIdx + (dir === 'up' ? -1 : 1)];
-    if (!other) return; // already at the top/bottom of its level
-    recordDiscrete();
+  // Reorder / re-parent a group by drag & drop. `pos` is relative to `targetId`:
+  //   'before' | 'after' — become a sibling just above / below the target
+  //   'inside'           — become a child (subfolder) of the target group
+  //   'root'             — move out to the top level (end of the list)
+  // Sibling order is simply the array order (the renderer and the engine both
+  // group by parentId and keep array order within a parent), so we only move the
+  // dragged group's own element — its whole subtree follows, since the children
+  // still point at it by id. Topmost in the list still wins a duplicate trigger.
+  function moveGroupTo(dragId, targetId, pos) {
+    if (!dragId || dragId === targetId) return;
+    const desc = groupDescendants(dragId);       // can't drop a group into itself or its own subtree
+    if (targetId && desc.has(targetId)) return;
     const arr = [...groups];
-    const i = arr.findIndex((x) => x.id === g.id);
-    const j = arr.findIndex((x) => x.id === other.id);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
+    const di = arr.findIndex((g) => g.id === dragId);
+    if (di < 0) return;
+    const [moved] = arr.splice(di, 1);
+    let parentId = null;
+    if (pos === 'inside') parentId = targetId;
+    else if (pos === 'before' || pos === 'after') {
+      const t = groups.find((g) => g.id === targetId);
+      parentId = t ? (t.parentId || null) : null;
+    }
+    let idx = arr.length;
+    if (targetId && pos !== 'root') {
+      const ti = arr.findIndex((g) => g.id === targetId);
+      if (ti >= 0) idx = pos === 'before' ? ti : ti + 1; // 'inside' drops it right after the target
+    }
+    recordDiscrete();
+    arr.splice(idx, 0, { ...moved, parentId });
     commit({ ...data, groups: arr });
+  }
+
+  // Drag the divider to resize the snippet-list pane; the width is saved so it
+  // sticks between launches. Clamped so neither pane can collapse.
+  function startResize(e) {
+    e.preventDefault();
+    setResizing(true);
+    const onMove = (ev) => {
+      const w = Math.min(640, Math.max(240, ev.clientX));
+      sidebarWRef.current = w;
+      setSidebarW(w);
+    };
+    const onUp = () => {
+      setResizing(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setSetting({ sidebarWidth: Math.round(sidebarWRef.current) });
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   }
 
   // All groups nested under gid (any depth), including gid itself.
@@ -244,13 +301,11 @@ export default function App() {
       const pid = (g.parentId && ids.has(g.parentId)) ? g.parentId : null;
       return pid === (parentId || null);
     });
-    return kids.map((g, i) => (
+    return kids.map((g) => (
       <GroupBlock
         key={g.id} group={g} depth={depth} sortBy={settings.sortBy} filter={filter}
         selectedId={sel.snippetId}
-        canMoveUp={i > 0} canMoveDown={i < kids.length - 1}
-        onMoveUp={() => moveGroup(g.id, 'up')}
-        onMoveDown={() => moveGroup(g.id, 'down')}
+        draggingId={draggingId} setDraggingId={setDraggingId} onMoveGroupTo={moveGroupTo}
         onAddSubfolder={() => addGroup(g.id)}
         onSelect={(s) => selectSnippet(g.id, s)}
         onRename={(name) => renameGroup(g.id, name)}
@@ -378,6 +433,8 @@ export default function App() {
       { label: 'Import… (Snippy · CSV · Espanso)', onClick: doImport },
       { label: 'Export…', onClick: doExport },
       { sep: true },
+      { label: 'Check for updates…', onClick: () => { window.api.checkForUpdates(); showToast('Checking for updates…'); } },
+      { sep: true },
       { label: 'Preferences…', accel: 'Ctrl+,', onClick: () => setShowPrefs(true) }
     ],
     Edit: [
@@ -466,7 +523,7 @@ export default function App() {
   const totalSnippets = groups.reduce((n, g) => n + (g.snippets ? g.snippets.length : 0), 0);
 
   return (
-    <div className={`app theme-${theme}`}>
+    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}`}>
       {intro && (
         <div className={`intro-splash${introLeaving ? ' leaving' : ''}`}>
           <div className="intro-mark">
@@ -496,20 +553,27 @@ export default function App() {
       )}
 
       <div className="body">
-        <aside className="sidebar">
+        <aside className="sidebar" style={{ width: sidebarW }}>
           <div className="sidebar-head">
             <input className="search" placeholder="Search…" value={filter} onChange={(e) => setFilter(e.target.value)} />
             <button className="btn primary sm" title="New snippet" onClick={() => addSnippets(null, 1)}>+ Snippet</button>
           </div>
-          <div className="grouplist">
+          <div
+            className={`grouplist${draggingId ? ' dragging-active' : ''}`}
+            onDragOver={(e) => { if (draggingId) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } }}
+            onDrop={(e) => { if (!draggingId) return; e.preventDefault(); const id = e.dataTransfer.getData('text/plain') || draggingId; moveGroupTo(id, null, 'root'); setDraggingId(null); }}
+          >
             {groups.length === 0 && <div className="empty">No groups yet. File ▸ New Group.</div>}
             {renderGroups(null, 0)}
+            {draggingId && <div className="drop-root-hint">Drop here to move to the top level</div>}
           </div>
           <div className="sidebar-foot">
             <button className="linkbtn" onClick={addGroup}>+ New group</button>
             <span>{groups.length} group{groups.length === 1 ? '' : 's'} · {totalSnippets} snippet{totalSnippets === 1 ? '' : 's'}</span>
           </div>
         </aside>
+
+        <div className={`resizer${resizing ? ' active' : ''}`} onMouseDown={startResize} title="Drag to resize the list" />
 
         <main className="editor">
           {!liveDraft && (
@@ -588,10 +652,12 @@ export default function App() {
   );
 }
 
-function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, canMoveUp, canMoveDown, onMoveUp, onMoveDown, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
+function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, draggingId, setDraggingId, onMoveGroupTo, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
   const [collapsed, setCollapsed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(group.name);
+  const [dropPos, setDropPos] = useState(null); // 'before' | 'after' | 'inside' while dragging over
+  const headRef = useRef(null);
   useEffect(() => setName(group.name), [group.name]);
 
   const q = filter.toLowerCase();
@@ -603,9 +669,51 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, ca
 
   const hasChildren = React.Children.count(children) > 0;
 
+  // --- drag & drop reordering -------------------------------------------------
+  function dropZone(e) {
+    const el = headRef.current; if (!el) return 'inside';
+    const r = el.getBoundingClientRect();
+    const y = e.clientY;
+    if (y < r.top + r.height * 0.30) return 'before';
+    if (y <= r.bottom && y > r.bottom - r.height * 0.30) return 'after';
+    return 'inside'; // middle of the header, or anywhere over the body → nest inside
+  }
+  function onDragStart(e) {
+    e.stopPropagation();
+    e.dataTransfer.setData('text/plain', group.id);
+    e.dataTransfer.effectAllowed = 'move';
+    setDraggingId && setDraggingId(group.id);
+  }
+  function onDragEnd() { setDraggingId && setDraggingId(null); setDropPos(null); }
+  function onDragOver(e) {
+    if (!draggingId || draggingId === group.id) return; // nothing dragging, or it's me
+    e.preventDefault(); e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    const p = dropZone(e);
+    setDropPos((cur) => (cur === p ? cur : p));
+  }
+  function onDragLeave(e) {
+    if (e.currentTarget.contains(e.relatedTarget)) return; // moving onto a child, not really leaving
+    setDropPos(null);
+  }
+  function onDrop(e) {
+    if (!draggingId) return;
+    e.preventDefault(); e.stopPropagation();
+    const id = e.dataTransfer.getData('text/plain') || draggingId;
+    const p = dropZone(e);
+    setDropPos(null);
+    setDraggingId && setDraggingId(null);
+    onMoveGroupTo && onMoveGroupTo(id, group.id, p);
+  }
+
+  const cls = `group ${group.enabled === false ? 'disabled' : ''} ${depth ? 'nested' : ''} ` +
+    `${draggingId === group.id ? 'dragging' : ''} ${dropPos ? 'drop-' + dropPos : ''}`;
+
   return (
-    <div className={`group ${group.enabled === false ? 'disabled' : ''} ${depth ? 'nested' : ''}`}>
-      <div className="group-head" onClick={onPickGroup}>
+    <div className={cls} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      <div className="group-head" ref={headRef} onClick={onPickGroup}
+           draggable={!editing} onDragStart={onDragStart} onDragEnd={onDragEnd}
+           title="Drag to reorder or drop into another group">
         <button className="caret" onClick={(e) => { e.stopPropagation(); setCollapsed(!collapsed); }}>{collapsed ? '▸' : '▾'}</button>
         {editing ? (
           <input className="group-name-input" autoFocus value={name}
@@ -615,18 +723,16 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, ca
                  onClick={(e) => e.stopPropagation()} />
         ) : (
           <span className="group-name" onDoubleClick={(e) => { e.stopPropagation(); setEditing(true); }} title="Double-click to rename">
-            {depth > 0 && <span className="group-folder-ic" aria-hidden="true">🗀 </span>}{group.name}
+            {depth > 0 && <span className="group-folder-ic" aria-hidden="true">📁 </span>}{group.name}
           </span>
         )}
         <span className="group-count">{(group.snippets || []).length}</span>
-        <Toggle small on={group.enabled !== false} onChange={() => { onToggle(); }} stop />
         <span className="group-tools">
-          <button className="iconbtn" title="Move up" disabled={!canMoveUp} onClick={(e) => { e.stopPropagation(); onMoveUp(); }}>↑</button>
-          <button className="iconbtn" title="Move down" disabled={!canMoveDown} onClick={(e) => { e.stopPropagation(); onMoveDown(); }}>↓</button>
-          <button className="iconbtn" title="Add subfolder" onClick={(e) => { e.stopPropagation(); onAddSubfolder(); }}>🗀</button>
+          <button className="iconbtn" title="Add subfolder" onClick={(e) => { e.stopPropagation(); onAddSubfolder(); }}>📁</button>
           <button className="iconbtn" title="Add snippet" onClick={(e) => { e.stopPropagation(); onAdd(); }}>＋</button>
           <button className="iconbtn danger" title="Delete group" onClick={(e) => { e.stopPropagation(); onDelete(); }}>🗑</button>
         </span>
+        <Toggle small on={group.enabled !== false} onChange={() => { onToggle(); }} stop />
       </div>
       {!collapsed && (
         <>
@@ -807,7 +913,7 @@ function Preferences({ settings, platform, version, onChange, onClose }) {
         <button className="btn folder-btn" onClick={() => window.api.revealData()}>
           <span className="folder-ic" aria-hidden="true">📁</span> Open snippets folder
         </button>
-        <p className="dim small">Opens the folder where your snippets are stored — so you can back it up, share it, or drop one in. Automatic backups are kept in the <code>backups</code> subfolder.</p>
+        <p className="dim small">Opens the folder where your snippets are stored. A shareable copy of everything is written automatically to <code>My Snippets.snippy</code> each time you add or edit a snippet — share that file, or copy it to another computer and import it (File ▸ Import). Automatic backups are kept in the <code>backups</code> subfolder.</p>
       </section>
     </Modal>
   );
@@ -819,7 +925,7 @@ function About({ onClose, version }) {
       <div className="about">
         <div className="about-logo">»</div>
         <h2>Snippy</h2>
-        <p className="dim">Version {version || '0.1.2'}</p>
+        <p className="dim">Version {version || '0.1.3'}</p>
         <p>
           Snippy is a <b>text expander</b>. You give short abbreviations (like <code>;sig</code>)
           their own longer text, and whenever you type that abbreviation in any app, Snippy
@@ -932,7 +1038,7 @@ function Macros({ onClose }) {
       rows: [
         ['{clipboard}', 'Pastes whatever is currently on your clipboard into the expansion.'],
         ['{uuid}', 'A brand-new random ID (UUID) each time, e.g. for tickets or filenames.'],
-        ['{counter}', 'An auto-incrementing number that goes up by 1 every time you use it, and is remembered between restarts.']
+        ['{counter}', 'A number that goes up by 1 each time you use this snippet. Every snippet keeps its own count (remembered between restarts); delete a snippet and a new one starts again at 1.']
       ]
     },
     {

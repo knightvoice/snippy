@@ -1,8 +1,8 @@
 // Expansion engine: global keyboard capture (uiohook-napi) + typing buffer +
 // abbreviation matching + expansion via the platform injector.
 //
-// Mirrors TextExpander's daemon: a global low-level keyboard hook feeds a
-// match engine; on a hit we erase the trigger and inject the expansion.
+// A global low-level keyboard hook feeds a match engine; on a hit we erase the
+// trigger and inject the expansion.
 const { uIOhook } = require('uiohook-napi');
 const { clipboard } = require('electron');
 const crypto = require('node:crypto');
@@ -191,12 +191,20 @@ class Engine {
     this.suppress = 0;          // # of self-injected key events still to swallow
     this.suppressTimer = null;
     this.running = false;
-    this.counter = 0;
-    this._counterInit = false;
+    this.counters = {};         // per-snippet {counter} values, keyed by snippet id
+    this._countersInit = false;
     this.lastExpansion = null;  // { abbreviation, label } for UI feedback
     this.onExpand = null;       // optional callback(info)
     this.onFillIn = null;       // optional callback(payload) -> opens fill-in UI
-    this.onCounter = null;      // optional callback(n) -> persist counter
+    this.onCounter = null;      // optional callback(countersMap) -> persist counters
+  }
+
+  // Seed the per-snippet counters from disk once; thereafter the in-memory map
+  // is authoritative (persisted outward via onCounter) so it never rolls back.
+  initCounters(map) {
+    if (this._countersInit) return;
+    this.counters = (map && typeof map === 'object') ? { ...map } : {};
+    this._countersInit = true;
   }
 
   // Build the match table from ENABLED groups only. Keyed by lowercased
@@ -229,6 +237,13 @@ class Engine {
     };
     visit('');
     this.buffer = '';
+    // Drop per-snippet counters whose snippet no longer exists, so deleting a
+    // snippet resets its {counter} (a fresh snippet starts again at 1).
+    if (this._countersInit) {
+      const live = new Set();
+      for (const g of this.groups) for (const s of (g.snippets || [])) live.add(s.id);
+      for (const id of Object.keys(this.counters)) if (!live.has(id)) delete this.counters[id];
+    }
   }
 
   setSettings(settings) {
@@ -238,23 +253,26 @@ class Engine {
     this.appScope = settings.appScope || 'all';
     this.appList = Array.isArray(settings.appList) ? settings.appList : [];
     this.smartCase = settings.smartCase !== false;
-    // Adopt the persisted counter once; thereafter the in-memory value is
-    // authoritative (persisted outward via onCounter) so it never rolls back.
-    if (!this._counterInit) { this.counter = Number(settings.counter) || 0; this._counterInit = true; }
   }
 
   setTestMode(on) { this.testMode = !!on; }
   setPaused(on) { this.paused = !!on; this.buffer = ''; }
 
-  _nextCounter() {
-    this.counter = (this.counter || 0) + 1;
-    if (this.onCounter) { try { this.onCounter(this.counter); } catch {} }
-    return this.counter;
+  // Advance (and return) the counter for one specific snippet. Each snippet
+  // keeps its own count, so {counter} in snippet A is independent of snippet B,
+  // and a deleted snippet's count is dropped — a new one starts again at 1.
+  _nextCounter(snipId) {
+    if (!snipId) return 0;
+    const n = (this.counters[snipId] || 0) + 1;
+    this.counters[snipId] = n;
+    if (this.onCounter) { try { this.onCounter({ ...this.counters }); } catch {} }
+    return n;
   }
 
   // Apply macros + cursor for a finished template (used by the fill-in flow).
-  render(raw) { return renderTemplate(raw, { counter: () => this._nextCounter() }); }
-  composeFill(template, values) { return this.render(fillTemplate(template, values)); }
+  // snipId ties any {counter} to the snippet that fired.
+  render(raw, snipId) { return renderTemplate(raw, { counter: () => this._nextCounter(snipId) }); }
+  composeFill(template, values, snipId) { return this.render(fillTemplate(template, values), snipId); }
   parseFields(raw) { return parseFields(raw); }
 
   // Let main add to the suppression counter for keystrokes it injects itself
@@ -359,7 +377,7 @@ class Engine {
       return;
     }
 
-    let { text, caretLeft } = this.render(raw);
+    let { text, caretLeft } = this.render(raw, snip.id);
     if (this.smartCase) text = adaptCase(text, typed, snip.abbreviation);
 
     const usePaste = this.method === 'paste'

@@ -56,10 +56,10 @@ const DEFAULT_SETTINGS = {
   appList: [],             // executable names, e.g. ['chrome.exe']
   smartCase: true,         // case-insensitive trigger + case-adaptive output
   hotkeySearch: '',        // global hotkey to open the quick-search popup
-  counter: 0,              // persistent value for the {counter} macro
   launchAtLogin: false,    // start Snippy when you log in to Windows
   startHidden: false,      // when launched at login, start hidden in the tray
-  autoUpdate: true         // check GitHub for a newer version on launch
+  autoUpdate: true,        // check GitHub for a newer version on launch
+  sidebarWidth: 340        // width of the snippet list pane (px), user-resizable
 };
 
 function emptyStats() {
@@ -81,6 +81,7 @@ function defaultData() {
     version: DB_VERSION,
     settings: { ...DEFAULT_SETTINGS },
     stats: emptyStats(),
+    counters: {},
     groups: [
       {
         id: 'g-default',
@@ -132,8 +133,19 @@ function normalize(data) {
     groups = [{ id: 'g-default', name: 'My Snippets', enabled: true, snippets: d.snippets }];
   }
   if (!groups) groups = defaultData().groups;
+  const groupsN = groups.map(normalizeGroup);
 
-  return { version: DB_VERSION, settings, stats: normalizeStats(d.stats), groups: groups.map(normalizeGroup) };
+  // Per-snippet {counter} values. Keep only counters whose snippet still exists,
+  // so deleting a snippet drops its count (a fresh snippet starts again at 1).
+  const liveIds = new Set();
+  for (const g of groupsN) for (const s of g.snippets) liveIds.add(s.id);
+  const countersIn = (d.counters && typeof d.counters === 'object') ? d.counters : {};
+  const counters = {};
+  for (const [id, n] of Object.entries(countersIn)) {
+    if (liveIds.has(id) && Number.isFinite(Number(n))) counters[id] = Number(n);
+  }
+
+  return { version: DB_VERSION, settings, stats: normalizeStats(d.stats), groups: groupsN, counters };
 }
 
 function load() {
@@ -158,11 +170,29 @@ function load() {
   }
 }
 
+// Keep a plain, shareable copy of the whole library next to the data file, as
+// "My Snippets.snippy". It's rewritten on every save, so the folder the user
+// opens from Preferences always holds an up-to-date file they can share or copy
+// to another computer and import. Same format the Export command produces.
+const SHARED_LIBRARY_NAME = 'My Snippets.snippy';
+function writeSharedLibrary(out) {
+  try {
+    const payload = {
+      app: 'snippy', format: 'snippy-library', version: DB_VERSION,
+      exportedAt: new Date().toISOString(), groups: out.groups
+    };
+    fs.writeFileSync(path.join(app.getPath('userData'), SHARED_LIBRARY_NAME), JSON.stringify(payload, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[store] shared library write failed:', err && err.message);
+  }
+}
+
 function save(data) {
   const out = normalize(data);
   rotateBackup();  // snapshot the previous version before overwriting it
   fs.mkdirSync(path.dirname(dbPath()), { recursive: true });
   fs.writeFileSync(dbPath(), JSON.stringify(out, null, 2), 'utf8');
+  writeSharedLibrary(out); // keep the shareable "My Snippets.snippy" in sync
   return out;
 }
 

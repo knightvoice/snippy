@@ -19,6 +19,7 @@ let tray = null;
 let data = null;
 let quitting = false;
 let statsSaveTimer = null;
+let lastPromptedVersion = null; // so the "update ready" dialog shows once per version
 
 const INDEX_HTML = path.join(__dirname, '..', 'renderer', 'dist', 'index.html');
 const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.png');
@@ -49,8 +50,36 @@ function setupUpdater() {
   autoUpdater.on('update-available', (info) => sendUpdate({ status: 'downloading', version: info && info.version, percent: 0 }));
   autoUpdater.on('update-not-available', () => sendUpdate({ status: 'none' }));
   autoUpdater.on('download-progress', (p) => sendUpdate({ status: 'downloading', percent: Math.round((p && p.percent) || 0) }));
-  autoUpdater.on('update-downloaded', (info) => sendUpdate({ status: 'downloaded', version: info && info.version }));
+  autoUpdater.on('update-downloaded', (info) => {
+    const v = info && info.version;
+    sendUpdate({ status: 'downloaded', version: v });
+    promptInstall(v); // pop a "new version available — now or later?" window
+  });
   autoUpdater.on('error', (err) => sendUpdate({ status: 'error', message: (err && err.message) || String(err) }));
+}
+
+// A new version has finished downloading: ask the user whether to install it now
+// (restart into it) or later (it installs automatically next time Snippy quits).
+async function promptInstall(version) {
+  if (version && version === lastPromptedVersion) return; // only ask once per version
+  lastPromptedVersion = version || lastPromptedVersion;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
+    const r = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      type: 'info',
+      buttons: ['Update now', 'Later'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Update available',
+      message: `A new version of Snippy${version ? ' (v' + version + ')' : ''} is available.`,
+      detail: 'Do you want to update now? Snippy will restart to install it. If you choose Later, it installs automatically the next time you quit Snippy.'
+    });
+    if (r.response === 0) {
+      flushStatsSave();           // don't lose stats recorded this session
+      quitting = true;
+      autoUpdater.quitAndInstall();
+    }
+  } catch (e) { console.error('[update] prompt failed:', e && e.message); }
 }
 function checkForUpdates() {
   // The updater only works in the packaged app (it reads the bundled feed URL).
@@ -70,6 +99,13 @@ function bumpStats(id, savedChars) {
 function scheduleStatsSave() {
   clearTimeout(statsSaveTimer);
   statsSaveTimer = setTimeout(() => { try { store.save(data); } catch {} notifyRenderer(); }, 1200);
+}
+// Write any pending stats to disk right now. Called before the app quits or
+// installs an update so expansion counts recorded this session are never lost.
+function flushStatsSave() {
+  clearTimeout(statsSaveTimer);
+  statsSaveTimer = null;
+  try { if (data) store.save(data); } catch (e) { console.error('[stats] flush failed:', e && e.message); }
 }
 
 function findSnippet(id) {
@@ -288,7 +324,8 @@ if (!app.requestSingleInstanceLock()) {
       }
     };
     engine.onFillIn = (payload) => { try { openFillIn(payload); } catch (e) { console.error('[fillin]', e); } };
-    engine.onCounter = (n) => { data.settings.counter = n; scheduleStatsSave(); };
+    engine.onCounter = (counters) => { data.counters = counters; scheduleStatsSave(); };
+    engine.initCounters(data.counters || {});
     try { engine.start(); } catch (err) { console.error('[engine] start failed:', err); }
     createTray();
     createWindow({ show: !process.argv.includes('--hidden') });
@@ -300,18 +337,18 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', () => {});
-app.on('before-quit', () => { quitting = true; engine.stop(); globalShortcut.unregisterAll(); });
+app.on('before-quit', () => { quitting = true; flushStatsSave(); engine.stop(); globalShortcut.unregisterAll(); });
 
 // --- IPC ---
 ipcMain.handle('get-data', () => publicData());
 
 ipcMain.handle('save-data', (_e, incoming) => {
-  data = store.normalize({ settings: incoming.settings, groups: incoming.groups, stats: data.stats });
-  // The engine's in-memory counter is authoritative; don't let a stale renderer
-  // snapshot roll it back on disk.
-  if (engine._counterInit) data.settings.counter = engine.counter;
+  // The engine's in-memory per-snippet counters are authoritative; don't let a
+  // stale renderer snapshot (which never carries counters) roll them back.
+  const counters = engine._countersInit ? engine.counters : data.counters;
+  data = store.normalize({ settings: incoming.settings, groups: incoming.groups, stats: data.stats, counters });
   store.save(data);
-  applyAll();
+  applyAll(); // setGroups prunes counters for any snippet the renderer removed
   return publicData();
 });
 
@@ -332,7 +369,7 @@ ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return t
 ipcMain.handle('check-for-updates', () => { checkForUpdates(); return updateState; });
 ipcMain.handle('get-update-state', () => updateState);
 ipcMain.handle('install-update', () => {
-  try { quitting = true; autoUpdater.quitAndInstall(); }
+  try { flushStatsSave(); quitting = true; autoUpdater.quitAndInstall(); }
   catch (e) { console.error('[update] install failed:', e && e.message); }
   return true;
 });
@@ -360,7 +397,7 @@ ipcMain.handle('submit-fillin', async (_e, values) => {
   const p = pendingFill; pendingFill = null;
   hidePopup(fillWindow);
   if (!p) return false;
-  const { text, caretLeft } = engine.composeFill(p.template, values || {});
+  const { text, caretLeft } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id);
   await injectToTarget(p.handle, text, caretLeft);
   const abbrevLen = (p.snippet.abbreviation || '').length;
   bumpStats(p.snippet.id, Math.max(0, text.length - abbrevLen));
@@ -381,7 +418,7 @@ ipcMain.handle('insert-snippet', async (_e, snippetId) => {
   hidePopup(searchWindow);
   const found = findSnippet(snippetId);
   if (!found) return false;
-  const { text, caretLeft } = engine.composeFill(found.snip.expansion || '', {}); // fields -> defaults
+  const { text, caretLeft } = engine.composeFill(found.snip.expansion || '', {}, found.snip.id); // fields -> defaults
   await injectToTarget(t, text, caretLeft);
   bumpStats(snippetId, Math.max(0, text.length - (found.snip.abbreviation || '').length));
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -416,7 +453,7 @@ ipcMain.handle('import-library', async () => {
     filters: [
       { name: 'All supported', extensions: ['snippy', 'json', 'csv', 'yml', 'yaml'] },
       { name: 'Snippy / JSON', extensions: ['snippy', 'json'] },
-      { name: 'CSV (TextExpander, aText, generic)', extensions: ['csv'] },
+      { name: 'CSV (abbreviation, expansion)', extensions: ['csv'] },
       { name: 'Espanso config', extensions: ['yml', 'yaml'] }
     ]
   });
