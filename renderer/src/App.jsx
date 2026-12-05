@@ -1633,7 +1633,7 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
     {
       title: 'Reuse',
       rows: [
-        ['{snippet:;sig}', 'Inserts another snippet by its abbreviation — e.g. your signature at the end of every email template. Its macros and fill-ins work too, and it can come from a group that’s switched off.']
+        ['{snippet:;sig}', 'Inserts another snippet by its abbreviation — e.g. your signature at the end of every email template. Its macros and fill-ins work too, and it can come from a group that’s switched off. Swap ;sig for the abbreviation of the snippet you want.']
       ]
     }
   ];
@@ -1648,7 +1648,7 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
         ? <div className="macro-callout"><Icon name="plus" size={14} stroke={2.4} /><span>Click any macro to insert it at the cursor in <b>{target}</b>.</span></div>
         : <div className="macro-callout muted">Open a snippet first to insert macros from this list.</div>}
       {sections.map((sec) => (
-        <div className="macro-sec" key={sec.title}>
+        <div className="macro-sec" key={sec.title} ref={sec.title === 'Reuse' ? reuseRef : undefined}>
           <h3 className="stats-h">{sec.title}</h3>
           {sec.note && <p className="dim small macro-note">{sec.note}</p>}
           <table className="macro-table">
@@ -1668,28 +1668,6 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
           </table>
         </div>
       ))}
-      <div className="macro-sec" ref={reuseRef}>
-        <h3 className="stats-h">Your snippets</h3>
-        {snippets.length === 0
-          ? <p className="dim small">Snippets with an abbreviation show up here so you can insert them into this one.</p>
-          : (
-            <table className="macro-table">
-              <tbody>
-                {snippets.map((sn) => {
-                  const tok = `{snippet:${sn.abbreviation}}`;
-                  return (
-                    <tr key={sn.id} className={onInsert ? 'insertable' : ''} onClick={onInsert ? () => onInsert(tok) : undefined}>
-                      <td>{onInsert
-                        ? <button type="button" className="macro-chip" onClick={(e) => { e.stopPropagation(); onInsert(tok); }}>{tok}</button>
-                        : <code className="abbr">{tok}</code>}</td>
-                      <td className="mac-desc">{sn.label || (sn.expansion || '').slice(0, 60) || 'Untitled'} <span className="dim">· {sn.groupName}</span></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-      </div>
       <p className="dim small">
         <code>{'{cursor}'}</code> and the key macros work in plain-text snippets only (in a snippet that presses keys, <code>{'{cursor}'}</code> is ignored). <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
         trigger: <code>;sig</code> stays as written, <code>;Sig</code> Capitalizes it, and
