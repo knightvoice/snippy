@@ -516,8 +516,8 @@ ipcMain.handle('export-library', async () => {
 
 ipcMain.handle('import-library', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: 'Import snippets',
-    properties: ['openFile'],
+    title: 'Import snippets (select one or more files)',
+    properties: ['openFile', 'multiSelections'],
     filters: [
       { name: 'All supported', extensions: ['snippy', 'json', 'csv', 'yml', 'yaml'] },
       { name: 'Snippy / JSON', extensions: ['snippy', 'json'] },
@@ -525,51 +525,82 @@ ipcMain.handle('import-library', async () => {
       { name: 'Espanso config', extensions: ['yml', 'yaml'] }
     ]
   });
-  if (res.canceled || !res.filePaths[0]) return { canceled: true };
-  const filePath = res.filePaths[0];
-  const ext = path.extname(filePath).toLowerCase();
-  let raw;
-  try { raw = fs.readFileSync(filePath, 'utf8'); }
-  catch { return { canceled: false, error: 'Could not read that file.' }; }
+  if (res.canceled || !res.filePaths.length) return { canceled: true };
 
-  let incomingGroups = [];
-  if (ext === '.csv') {
-    const snippets = csvToSnippets(raw);
-    if (!snippets.length) return { canceled: false, error: 'No snippets found in that CSV. Expecting an abbreviation column and an expansion column.' };
-    incomingGroups = [{ name: 'Imported (CSV)', snippets }];
-  } else if (ext === '.yml' || ext === '.yaml') {
-    const snippets = espansoToSnippets(raw);
-    if (!snippets.length) return { canceled: false, error: 'No matches found in that Espanso file.' };
-    incomingGroups = [{ name: 'Imported (Espanso)', snippets }];
-  } else {
-    let parsed;
-    try { parsed = JSON.parse(raw); }
-    catch { return { canceled: false, error: 'That file is not valid JSON.' }; }
-    // Accept: {groups:[...]}, array of groups, {snippets:[...]}, or array of snippets
-    if (Array.isArray(parsed)) {
-      incomingGroups = parsed.length && parsed[0] && Array.isArray(parsed[0].snippets)
-        ? parsed : [{ name: 'Imported', snippets: parsed }];
-    } else if (parsed && Array.isArray(parsed.groups)) {
-      incomingGroups = parsed.groups;
-    } else if (parsed && Array.isArray(parsed.snippets)) {
-      incomingGroups = [{ name: 'Imported', snippets: parsed.snippets }];
-    } else {
-      return { canceled: false, error: "That file doesn't look like a Snippy library." };
-    }
+  const fresh = [];
+  const errors = [];
+  for (const filePath of res.filePaths) {
+    const file = path.basename(filePath);
+    const r = readImportFile(filePath);
+    if (r.error) { errors.push({ file, error: r.error }); continue; }
+    fresh.push(...r.groups);
   }
-
-  // Regenerate ids so imports never collide with existing data
-  const fresh = incomingGroups.map((g) => ({
-    id: store.newId('g'),
-    name: String(g.name || 'Imported') ,
-    enabled: g.enabled !== false,
-    snippets: (g.snippets || []).map((s) => ({ ...s, id: store.newId() }))
-  }));
+  if (!fresh.length) {
+    const error = errors.length === 1 ? errors[0].error : `Nothing could be imported from those ${errors.length} files.`;
+    return { canceled: false, error, errors };
+  }
   data.groups = data.groups.concat(fresh);
   data = store.normalize(data);
   store.save(data);
   applyAll();
   notifyRenderer();
   const count = fresh.reduce((n, g) => n + g.snippets.length, 0);
-  return { canceled: false, groups: fresh.length, count };
+  const files = res.filePaths.length - errors.length;
+  return { canceled: false, files, groups: fresh.length, count, errors };
 });
+
+// One import file -> { groups } ready to append, or { error }.
+// CSV, Espanso and plain snippet lists become one group named after the file
+// ("Email replies.csv" -> "Email replies"); a Snippy library keeps its own
+// groups and folders. Every group gets fresh ids, and imports start collapsed
+// so a big file doesn't flood the sidebar.
+function readImportFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const fileName = path.basename(filePath, path.extname(filePath)).trim() || 'Imported';
+  let raw;
+  try { raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, ''); } // Excel adds a BOM to CSV
+  catch { return { error: `Could not read ${path.basename(filePath)}.` }; }
+
+  let incoming;
+  if (ext === '.csv') {
+    const snippets = csvToSnippets(raw);
+    if (!snippets.length) return { error: `No snippets found in ${path.basename(filePath)}. Expecting an abbreviation column and an expansion column.` };
+    incoming = [{ name: fileName, snippets }];
+  } else if (ext === '.yml' || ext === '.yaml') {
+    const snippets = espansoToSnippets(raw);
+    if (!snippets.length) return { error: `No matches found in ${path.basename(filePath)}.` };
+    incoming = [{ name: fileName, snippets }];
+  } else {
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch { return { error: `${path.basename(filePath)} is not a valid Snippy or JSON file.` }; }
+    // Accept: {groups:[...]}, array of groups, {snippets:[...]}, or array of snippets
+    if (Array.isArray(parsed)) {
+      incoming = parsed.length && parsed[0] && Array.isArray(parsed[0].snippets)
+        ? parsed : [{ name: fileName, snippets: parsed }];
+    } else if (parsed && Array.isArray(parsed.groups)) {
+      incoming = parsed.groups;
+    } else if (parsed && Array.isArray(parsed.snippets)) {
+      incoming = [{ name: fileName, snippets: parsed.snippets }];
+    } else {
+      return { error: `${path.basename(filePath)} doesn't look like a Snippy library.` };
+    }
+  }
+
+  // Fresh ids so imports never collide with existing data. Folders inside a
+  // library keep pointing at their (renamed) parent.
+  const idMap = new Map();
+  for (const g of incoming) if (g.id) idMap.set(g.id, store.newId('g'));
+  const groups = incoming.map((g) => {
+    const parentId = g.parentId && idMap.has(g.parentId) ? idMap.get(g.parentId) : null;
+    return {
+      id: g.id && idMap.has(g.id) ? idMap.get(g.id) : store.newId('g'),
+      name: String(g.name || fileName),
+      enabled: g.enabled !== false,
+      parentId,
+      collapsed: !parentId, // top level folded shut; open it to see the snippets
+      snippets: (g.snippets || []).map((s) => ({ ...s, id: store.newId() }))
+    };
+  });
+  return { groups };
+}

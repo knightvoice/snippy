@@ -235,6 +235,10 @@ export default function App() {
     recordDiscrete();
     commit({ ...data, groups: groups.map((g) => (g.id === gid ? { ...g, enabled: !g.enabled } : g)) });
   }
+  // Open / fold a group in the sidebar. Remembered, but not an undo step.
+  function setGroupCollapsed(gid, collapsed) {
+    commit({ ...data, groups: groups.map((g) => (g.id === gid ? { ...g, collapsed } : g)) });
+  }
   // Reorder / re-parent a group by drag & drop. `pos` is relative to `targetId`:
   //   'before' | 'after' — become a sibling just above / below the target
   //   'inside'           — become a child (subfolder) of the target group
@@ -345,6 +349,7 @@ export default function App() {
         onSelect={(s) => selectSnippet(g.id, s)}
         onRename={(name) => renameGroup(g.id, name)}
         onToggle={() => toggleGroup(g.id)}
+        onCollapse={(v) => setGroupCollapsed(g.id, v)}
         onDelete={() => deleteGroup(g.id)}
         onAdd={() => addSnippets(g.id, 1)}
         onPickGroup={() => setSel({ groupId: g.id, snippetId: sel.snippetId })}
@@ -363,7 +368,7 @@ export default function App() {
     const fresh = Array.from({ length: count }, () => ({
       id: localId(), abbreviation: '', expansion: '', label: '', createdAt: now, updatedAt: now
     }));
-    const next = { ...data, groups: groups.map((g) => (g.id === targetId ? { ...g, snippets: [...fresh, ...g.snippets] } : g)) };
+    const next = { ...data, groups: groups.map((g) => (g.id === targetId ? { ...g, collapsed: false, snippets: [...fresh, ...g.snippets] } : g)) };
     commit(next);
     setSel({ groupId: targetId, snippetId: fresh[0].id });
     setDraft({ ...fresh[0] });
@@ -485,7 +490,12 @@ export default function App() {
       if (r.error) showToast(r.error);
       return;
     }
-    showToast(`Imported ${r.count} snippets in ${r.groups} group(s)`);
+    const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+    let msg = `Imported ${n(r.count, 'snippet', 'snippets')} into ${n(r.groups, 'group', 'groups')}`;
+    if (r.files > 1) msg += ` from ${r.files} files`;
+    if (r.errors && r.errors.length === 1) msg += `. Skipped ${r.errors[0].file}: ${r.errors[0].error}`;
+    else if (r.errors && r.errors.length) msg += `. Skipped ${r.errors.length} files that couldn't be read: ${r.errors.map((e) => e.file).join(', ')}`;
+    showToast(msg);
   }
 
   // --- menu definition ---
@@ -970,8 +980,9 @@ export default function App() {
   );
 }
 
-function GroupBlock({ group, depth = 0, children, sortBy, filter, isCurrent, selectedId, draggingId, setDraggingId, onMoveGroupTo, draggingSnip, setDraggingSnip, onMoveSnippet, conflicts, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
-  const [collapsed, setCollapsed] = useState(false);
+function GroupBlock({ group, depth = 0, children, sortBy, filter, isCurrent, selectedId, draggingId, setDraggingId, onMoveGroupTo, draggingSnip, setDraggingSnip, onMoveSnippet, conflicts, onAddSubfolder, onSelect, onRename, onToggle, onCollapse, onDelete, onAdd, onPickGroup }) {
+  const collapsed = !!group.collapsed;
+  const setCollapsed = (v) => onCollapse && onCollapse(v);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(group.name);
   const [dropPos, setDropPos] = useState(null); // 'before' | 'after' | 'inside' while dragging over
@@ -1324,7 +1335,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.5'}</p>
+        <p className="dim small">Version {version || '0.1.6'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.

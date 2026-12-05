@@ -123,6 +123,7 @@ function normalizeGroup(g) {
     name: String(g.name || 'Untitled group'),
     enabled: g.enabled !== false,
     parentId: g.parentId || null, // null = top-level; otherwise nested in that group
+    collapsed: !!g.collapsed,     // folded shut in the sidebar (imports start this way)
     snippets: Array.isArray(g.snippets) ? g.snippets.map(normalizeSnippet) : []
   };
 }
