@@ -1,6 +1,6 @@
 {
   "name": "snippy",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Snippy — a cross-platform text expander (Electron + React).",
   "main": "electron/main.js",
   "author": "KnightVoice",
@@ -12,7 +12,7 @@
     "electron": "electron .",
     "dev:renderer": "vite build --watch",
     "dist": "npm run icon && npm run build:renderer && electron-builder --win nsis --publish never",
-    "dist:mac": "npm run icon && npm run build:renderer && electron-builder --mac dmg --publish never"
+    "dist:mac": "npm run icon && npm run build:renderer && electron-builder --mac --publish never"
   },
   "build": {
     "appId": "com.knightvoice.snippy",
@@ -55,11 +55,24 @@
     },
     "mac": {
       "target": [
-        "dmg"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
       ],
       "category": "public.app-category.productivity",
       "icon": "assets/icon.icns",
-      "identity": null,
+      "identity": "-",
       "hardenedRuntime": true,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
@@ -69,7 +82,8 @@
       }
     },
     "dmg": {
-      "title": "Snippy ${version}"
+      "title": "Snippy ${version}",
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
     },
     "copyright": "Copyright © 2026 KnightVoice"
   },

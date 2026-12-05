@@ -6,6 +6,11 @@ const engine = require('./engine');
 const injector = require('./injector');
 const activeapp = require('./activeapp');
 const { autoUpdater } = require('electron-updater');
+// macOS installs its own updates (see macupdate.js): Squirrel.Mac only accepts
+// builds signed with a paid Apple Developer ID.
+const IS_MAC = process.platform === 'darwin';
+const macUpdate = IS_MAC ? require('./macupdate') : null;
+let macDownloading = false;
 
 // Allow the renderer's expansion "beep" to play without a user gesture.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -44,10 +49,23 @@ function sendUpdate(state) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update-status', state);
 }
 function setupUpdater() {
-  autoUpdater.autoDownload = true;          // fetch the update as soon as one is found
-  autoUpdater.autoInstallOnAppQuit = true;  // ...and install it when the app next quits
+  autoUpdater.autoDownload = !IS_MAC;          // fetch the update as soon as one is found
+  autoUpdater.autoInstallOnAppQuit = !IS_MAC;  // ...and install it when the app next quits
   autoUpdater.on('checking-for-update', () => sendUpdate({ status: 'checking' }));
-  autoUpdater.on('update-available', (info) => sendUpdate({ status: 'downloading', version: info && info.version, percent: 0 }));
+  autoUpdater.on('update-available', (info) => {
+    const version = info && info.version;
+    if (!IS_MAC) { sendUpdate({ status: 'downloading', version, percent: 0 }); return; }
+    if (macUpdate.hasUpdate()) { sendUpdate({ status: 'downloaded', version }); promptInstall(version); return; }
+    if (macDownloading) return;
+    const can = macUpdate.canSelfUpdate();
+    if (!can.ok) { sendUpdate({ status: 'error', message: `Version ${version} is available. ${can.reason}` }); return; }
+    macDownloading = true;
+    sendUpdate({ status: 'downloading', version, percent: 0 });
+    macUpdate.download(info, (percent) => sendUpdate({ status: 'downloading', version, percent }))
+      .then(() => { sendUpdate({ status: 'downloaded', version }); promptInstall(version); })
+      .catch((err) => sendUpdate({ status: 'error', message: (err && err.message) || String(err) }))
+      .finally(() => { macDownloading = false; });
+  });
   autoUpdater.on('update-not-available', () => sendUpdate({ status: 'none' }));
   autoUpdater.on('download-progress', (p) => sendUpdate({ status: 'downloading', percent: Math.round((p && p.percent) || 0) }));
   autoUpdater.on('update-downloaded', (info) => {
@@ -73,13 +91,18 @@ async function promptInstall(version) {
       title: 'Update available',
       message: `A new version of Snippy${version ? ' (v' + version + ')' : ''} is available.`,
       detail: 'Do you want to update now? Snippy will restart to install it. If you choose Later, it installs automatically the next time you quit Snippy.'
+        + (IS_MAC ? '\n\nAfter updating, macOS may ask you to allow Snippy in Accessibility and Input Monitoring again.' : '')
     });
-    if (r.response === 0) {
-      flushStatsSave();           // don't lose stats recorded this session
-      quitting = true;
-      autoUpdater.quitAndInstall();
-    }
+    if (r.response === 0) installUpdateNow();
   } catch (e) { console.error('[update] prompt failed:', e && e.message); }
+}
+
+// Restart into the downloaded update.
+function installUpdateNow() {
+  flushStatsSave();           // don't lose stats recorded this session
+  quitting = true;
+  if (IS_MAC) { if (macUpdate.install(true)) app.quit(); return; }
+  autoUpdater.quitAndInstall();
 }
 function checkForUpdates() {
   // The updater only works in the packaged app (it reads the bundled feed URL).
@@ -351,7 +374,11 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', () => {});
-app.on('before-quit', () => { quitting = true; flushStatsSave(); engine.stop(); globalShortcut.unregisterAll(); });
+app.on('before-quit', () => {
+  quitting = true; flushStatsSave(); engine.stop(); globalShortcut.unregisterAll();
+  // A Mac update the user chose to install "Later" goes in now (no relaunch).
+  if (IS_MAC && macUpdate.hasUpdate()) { try { macUpdate.install(false); } catch (e) { console.error('[update] install failed:', e && e.message); } }
+});
 
 // --- IPC ---
 ipcMain.handle('get-data', () => publicData());
@@ -409,7 +436,7 @@ ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return t
 ipcMain.handle('check-for-updates', () => { checkForUpdates(); return updateState; });
 ipcMain.handle('get-update-state', () => updateState);
 ipcMain.handle('install-update', () => {
-  try { flushStatsSave(); quitting = true; autoUpdater.quitAndInstall(); }
+  try { installUpdateNow(); }
   catch (e) { console.error('[update] install failed:', e && e.message); }
   return true;
 });

@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            flags: --mac dmg
+            flags: --mac
             artifact: Snippy-macOS
             glob: dist-installer/*.dmg
           - os: windows-latest
