@@ -146,14 +146,78 @@ async function injectToTarget(handle, text, caretLeft, html) {
   const prev = clipboard.readText();
   if (handle && activeapp.focusWindow) { try { activeapp.focusWindow(handle); } catch {} }
   await delay(140); // let the OS settle focus on the target window
+  // Automation snippet (key presses / pauses): run it step by step instead.
+  if (!html && engine.hasActions(text)) { await engine.runSequence(0, text); return; }
   // Stage the clipboard after focusing, so rich output can adapt to the target app.
+  cliphistory.quiet(1500); // Snippy's own clipboard use isn't history
   if (html) engine.writeRichClipboard(html, text, engine.clipboardOwner);
   else clipboard.writeText(text);
   await delay(30);
   engine.suppressEvents(injector.pasteEventCount(0, caretLeft));
   injector.pasteExpansion(0, caretLeft);
-  setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 300);
+  setTimeout(() => { try { cliphistory.quiet(1500); clipboard.writeText(prev); } catch {} }, 300);
 }
+
+// --- clipboard history ---
+const cliphistory = require('./cliphistory');
+let clipsWindow = null;
+let clipsTarget = null;
+let clipsArmed = false;
+
+function applyClipHistory() {
+  if (data.settings.clipHistory === false) { cliphistory.stop(); cliphistory.clear(); return; }
+  cliphistory.start((list) => {
+    if (clipsWindow && !clipsWindow.isDestroyed() && clipsWindow.isVisible()) clipsWindow.webContents.send('clips-show', { items: list, enabled: true });
+  });
+}
+
+function openClips() {
+  let handle = null;
+  try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
+  clipsTarget = handle;
+  if (!clipsWindow || clipsWindow.isDestroyed()) {
+    clipsWindow = createPopup('clips', 520, 460);
+    clipsWindow.on('blur', () => { if (clipsArmed && clipsWindow.isVisible()) { clipsArmed = false; hidePopup(clipsWindow); } });
+  }
+  clipsArmed = false;
+  showPopup(clipsWindow, () => {
+    clipsWindow.webContents.send('clips-show', { items: cliphistory.list(), enabled: data.settings.clipHistory !== false, hotkey: data.settings.hotkeyClipboard || '' });
+    clipsArmed = true;
+  });
+}
+
+// Paste a history item into the app the user was in. It stays on the
+// clipboard afterwards (and moves to the top of the history), like Win+V.
+ipcMain.handle('paste-clip', async (_e, id) => {
+  const t = clipsTarget; clipsTarget = null;
+  clipsArmed = false;
+  hidePopup(clipsWindow);
+  const it = cliphistory.get(id);
+  if (!it || !injector.supported) return false;
+  if (t && activeapp.focusWindow) { try { activeapp.focusWindow(t); } catch {} }
+  await delay(140);
+  cliphistory.writeItem(it);
+  await delay(30);
+  engine.suppressEvents(injector.pasteEventCount(0, 0));
+  injector.pasteExpansion(0, 0);
+  return true;
+});
+ipcMain.handle('remove-clip', (_e, id) => { cliphistory.remove(id); return cliphistory.list(); });
+ipcMain.handle('clear-clips', () => { cliphistory.clear(); return []; });
+ipcMain.handle('close-clips', () => { clipsTarget = null; clipsArmed = false; hidePopup(clipsWindow); return true; });
+ipcMain.handle('open-clips', () => { openClips(); return true; });
+// Turn a copied text into a new snippet in the main window.
+ipcMain.handle('clip-to-snippet', (_e, id) => {
+  const it = cliphistory.get(id);
+  clipsTarget = null; clipsArmed = false;
+  hidePopup(clipsWindow);
+  if (!it || it.type !== 'text') return false;
+  createWindow();
+  const send = () => mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send('new-snippet-from-text', it.text);
+  if (mainWindow && mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', () => setTimeout(send, 300));
+  else setTimeout(send, 150);
+  return true;
+});
 
 function notifyRenderer() {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -178,6 +242,7 @@ function applyAll() {
   engine.setSettings(data.settings);
   console.log(`[data] groups=${data.groups.length} abbrevs=${engine.byAbbrev.size} enabled=${data.settings.enabled}`);
   registerHotkeys();
+  applyClipHistory();
   applySpellcheck();
   applyLoginItem();
   refreshTray();
@@ -214,6 +279,7 @@ function registerHotkeys() {
   bind(s.hotkeyDisable, () => setEnabled(false));
   bind(s.hotkeyToggle, () => setEnabled(!data.settings.enabled));
   bind(s.hotkeySearch, () => openSearch());
+  if (s.clipHistory !== false) bind(s.hotkeyClipboard, () => openClips());
 }
 
 function setEnabled(on) {
@@ -331,6 +397,7 @@ function buildTrayMenu() {
     { type: 'separator' },
     { label: 'Open Snippet Manager', click: createWindow },
     { label: 'Expansion enabled', type: 'checkbox', checked: data.settings.enabled, click: (i) => setEnabled(i.checked) },
+    { label: 'Clipboard history', enabled: data.settings.clipHistory !== false, click: () => openClips() },
     { type: 'separator' },
     { label: 'Quit Snippy', click: () => { quitting = true; app.quit(); } }
   ]);
@@ -467,7 +534,7 @@ ipcMain.handle('submit-fillin', async (_e, values) => {
   const { text, caretLeft, html } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id, p.rich);
   await injectToTarget(p.handle, text, caretLeft, html);
   const abbrevLen = (p.snippet.abbreviation || '').length;
-  bumpStats(p.snippet.id, Math.max(0, text.length - abbrevLen));
+  bumpStats(p.snippet.id, Math.max(0, engine.stripActions(text).length - abbrevLen));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('expanded', {
       abbreviation: p.snippet.abbreviation, label: p.snippet.label, id: p.snippet.id,
@@ -488,7 +555,7 @@ ipcMain.handle('insert-snippet', async (_e, snippetId) => {
   const src = engine.source(found.snip);
   const { text, caretLeft, html } = engine.composeFill(src.raw, {}, found.snip.id, src.rich); // fields -> defaults
   await injectToTarget(t, text, caretLeft, html);
-  bumpStats(snippetId, Math.max(0, text.length - (found.snip.abbreviation || '').length));
+  bumpStats(snippetId, Math.max(0, engine.stripActions(text).length - (found.snip.abbreviation || '').length));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('expanded', {
       abbreviation: found.snip.abbreviation, label: found.snip.label, id: snippetId,

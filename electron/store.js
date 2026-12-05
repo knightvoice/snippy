@@ -56,6 +56,8 @@ const DEFAULT_SETTINGS = {
   appList: [],             // executable names, e.g. ['chrome.exe']
   smartCase: true,         // case-insensitive trigger + case-adaptive output
   hotkeySearch: '',        // global hotkey to open the quick-search popup
+  clipHistory: true,       // remember the last 10 copies (in memory only)
+  hotkeyClipboard: 'CommandOrControl+Alt+V', // opens the clipboard history popup
   launchAtLogin: false,    // start Snippy when you log in to Windows
   startHidden: false,      // when launched at login, start hidden in the tray
   autoUpdate: true,        // check GitHub for a newer version on launch

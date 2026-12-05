@@ -96,6 +96,7 @@ export default function App() {
   const lastPushLen = useRef(0);
   const skipAutosave = useRef(false);
 
+  const newFromTextRef = useRef(null);
   const settings = data.settings || {};
   const theme = settings.theme === 'light' ? 'light' : 'dark';
 
@@ -120,7 +121,9 @@ export default function App() {
       else if (s.status === 'error') showToast('Update check failed');
       else if (s.status === 'dev') showToast('Updates only work in the installed app');
     });
-    return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); };
+    // Clipboard history ▸ "Make a snippet from this"
+    const offClip = window.api.onNewSnippetFromText && window.api.onNewSnippetFromText((t) => newFromTextRef.current && newFromTextRef.current(t));
+    return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); offClip && offClip(); };
   }, []);
 
   // keep the resizable sidebar width in sync with the saved setting
@@ -360,6 +363,19 @@ export default function App() {
   }
 
   // --- snippet ops ---
+  // New snippet pre-filled with copied text (from the clipboard history popup).
+  newFromTextRef.current = (text) => {
+    const targetId = (selectedGroup && selectedGroup.id) || (groups[0] && groups[0].id);
+    if (!targetId) { showToast('Add a group first, then try again'); return; }
+    recordDiscrete();
+    const now = Date.now();
+    const snip = { id: localId(), abbreviation: '', expansion: String(text || ''), label: '', createdAt: now, updatedAt: now };
+    commit({ ...data, groups: groups.map((g) => (g.id === targetId ? { ...g, collapsed: false, snippets: [snip, ...g.snippets] } : g)) });
+    setSel({ groupId: targetId, snippetId: snip.id });
+    setDraft({ ...snip });
+    showToast('Snippet created from your copy. Give it an abbreviation');
+  };
+
   function addSnippets(gid, count = 1) {
     const targetId = gid || (selectedGroup && selectedGroup.id) || (groups[0] && groups[0].id);
     if (!targetId) { addGroup(); return; }
@@ -517,6 +533,7 @@ export default function App() {
       { label: 'Undo', accel: 'Ctrl+Z', disabled: undoCount === 0, onClick: undo },
       { label: 'Redo', accel: 'Ctrl+Y', disabled: redoCount === 0, onClick: redo },
       { label: 'Duplicate snippet', accel: 'Ctrl+D', disabled: !selectedSnippet, onClick: duplicateSnippet },
+      { label: 'Clipboard history…', accel: prettyAccel(settings.hotkeyClipboard), disabled: settings.clipHistory === false, onClick: () => window.api.openClips() },
       { sep: true },
       { label: 'Add 2 snippets', onClick: () => addSnippets(null, 2) },
       { label: 'Add 5 snippets', onClick: () => addSnippets(null, 5) },
@@ -881,7 +898,7 @@ export default function App() {
                 <div className={`editor-box${liveDraft.format === 'rich' ? ' rich' : ''}`}>
                   <div className="macro-bar" role="toolbar" aria-label="Insert macro">
                     <span className="macro-bar-label">Insert</span>
-                    {['{date}', '{time}', '{clipboard}', '{cursor}', '{field:Name}', '{area:Notes}'].map((tok) => (
+                    {['{date}', '{time}', '{clipboard}', '{cursor}', '{field:Name}', '{area:Notes}', '{choice:Title=Mr|Ms}', '{tab}', '{enter}'].map((tok) => (
                       <button type="button" key={tok} className="macro-chip" title={`Insert ${tok} at the cursor`}
                               onMouseDown={(e) => e.preventDefault()} onClick={() => insertMacro(tok)}>{tok}</button>
                     ))}
@@ -938,7 +955,7 @@ export default function App() {
                       : !preview.text ? <span className="dim">Nothing yet — type the expansion above.</span>
                       : preview.cursorAt >= 0
                         ? <div className="preview-text">{preview.text.slice(0, preview.cursorAt)}<span className="pv-caret" title="{cursor} lands here" />{preview.text.slice(preview.cursorAt)}</div>
-                        : <div className="preview-text">{preview.text}</div>}
+                        : <div className="preview-text">{withKeyBadges(preview.text)}</div>}
                   </div>
                 </section>
               )}
@@ -1228,6 +1245,13 @@ function Preferences({ settings, platform, version, groups = [], stats = {}, con
               </PrefRow>
             </section>
             <section className="pref-sec">
+              <h3>Clipboard history</h3>
+              <PrefRow as="label" title="Remember my last 10 copies"
+                       hint={<>Text and pictures, kept in memory only and forgotten when Snippy quits. Copies from password managers are skipped. Open it with {settings.hotkeyClipboard ? <span className="kbd">{prettyAccel(settings.hotkeyClipboard)}</span> : 'a hotkey (Preferences ▸ Hotkeys)'}.</>}>
+                <Toggle small on={settings.clipHistory !== false} onChange={() => onChange({ clipHistory: settings.clipHistory === false })} />
+              </PrefRow>
+            </section>
+            <section className="pref-sec">
               <h3>Editor</h3>
               <PrefRow as="label" title="Check spelling" hint="English dictionary. Right-click an underlined word for suggestions.">
                 <Toggle small on={!!settings.spellcheck} onChange={() => onChange({ spellcheck: !settings.spellcheck })} />
@@ -1258,6 +1282,9 @@ function Preferences({ settings, platform, version, groups = [], stats = {}, con
           <section className="pref-sec">
             <h3>Global hotkeys</h3>
             <p className="pref-intro">These work in any app, even while Snippy is in the background.</p>
+            <PrefRow title="Clipboard history" hint="Your last 10 copies: pick one to paste it.">
+              <HotkeyInput value={settings.hotkeyClipboard} onChange={(v) => onChange({ hotkeyClipboard: v })} />
+            </PrefRow>
             <PrefRow title="Quick search" hint="Search your library and insert a snippet anywhere.">
               <HotkeyInput value={settings.hotkeySearch} onChange={(v) => onChange({ hotkeySearch: v })} />
             </PrefRow>
@@ -1453,6 +1480,10 @@ function About({ onClose, version }) {
 }
 
 
+function prettyAccel(a) {
+  return a ? String(a).replace(/CommandOrControl|CmdOrCtrl/g, 'Ctrl') : '';
+}
+
 function Shortcuts({ onClose }) {
   const rows = [
     ['New snippet', 'Ctrl + N'],
@@ -1464,7 +1495,8 @@ function Shortcuts({ onClose }) {
     ['Redo', 'Ctrl + Y'],
     ['Search snippets', 'Ctrl + F'],
     ['Move between snippets', '↑ / ↓'],
-    ['Open Preferences', 'Ctrl + ,']
+    ['Open Preferences', 'Ctrl + ,'],
+    ['Clipboard history (anywhere)', 'Ctrl + Alt + V (change in Preferences ▸ Hotkeys)']
   ];
   return (
     <Modal title="Keyboard Shortcuts" onClose={onClose}>
@@ -1532,6 +1564,25 @@ function Stats({ stats, groups, onClose }) {
   );
 }
 
+// Live preview: show key macros as small badges ("⇥ Tab", "⏎ Enter") so you
+// can see exactly what an automation snippet will press.
+const KEY_BADGE = { tab: '⇥ Tab', enter: '⏎ Enter', esc: 'Esc', escape: 'Esc', up: '↑', down: '↓', left: '←', right: '→',
+  home: 'Home', end: 'End', backspace: '⌫ Backspace', delete: 'Del', pageup: 'PgUp', pagedown: 'PgDn' };
+const ACTION_SPLIT = /(\{(?:tab|enter|esc|escape|up|down|left|right|home|end|backspace|delete|pageup|pagedown)(?:\*\d+)?\}|\{key:[^}]+\}|\{wait:\d+\})/gi;
+function withKeyBadges(text) {
+  const parts = String(text || '').split(ACTION_SPLIT);
+  if (parts.length === 1) return text;
+  return parts.map((p, i) => {
+    if (i % 2 === 0) return p;
+    const m = /^\{(?:key:)?([^}*]+?)(?:\*(\d+))?\}$/i.exec(p);
+    let label;
+    if (/^\{wait:/i.test(p)) label = '⏱ ' + (parseInt(p.slice(6), 10) / 1000).toLocaleString() + ' s';
+    else if (m) label = (KEY_BADGE[m[1].toLowerCase()] || m[1].split('+').map((k) => k.charAt(0).toUpperCase() + k.slice(1)).join(' + ')) + (m[2] ? ' ×' + m[2] : '');
+    else label = p;
+    return <span key={i} className="pv-key" title={p}>{label}</span>;
+  });
+}
+
 function Macros({ onClose, onInsert, target, snippets = [], focus }) {
   const reuseRef = useRef(null);
   useEffect(() => { if (focus === 'reuse' && reuseRef.current) reuseRef.current.scrollIntoView({ block: 'start' }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1561,7 +1612,22 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
         ['{cursor}', 'Where your typing cursor lands after the snippet is inserted — handy for jumping into the middle of a template.'],
         ['{field:Name}', 'Pops up a fill-in form: a single-line box labelled “Name”. The value you enter replaces the placeholder.'],
         ['{field:Name=Alex}', 'Same, but pre-filled with a default (“Alex”) you can keep or overwrite.'],
-        ['{area:Notes}', 'A fill-in prompt with a larger, multi-line box — for longer answers.']
+        ['{area:Notes}', 'A fill-in prompt with a larger, multi-line box — for longer answers.'],
+        ['{choice:Title=Mr|Mrs|Ms}', 'A dropdown in the fill-in form, labelled “Title”, with the options separated by |. The first option is picked by default. Leave out the label for a quick one: {choice:Yes|No}.'],
+        ['{toggle:Add phone}Call me on 555 0100{/toggle}', 'A checkbox in the fill-in form. Tick it and the text between the tags is included; leave it unticked and it’s left out. Add =on to tick it by default: {toggle:Add phone=on}.']
+      ]
+    },
+    {
+      title: 'Keys & automation',
+      note: 'Plain-text snippets only. Snippy types the text and presses the keys in order, so one snippet can fill out a whole form.',
+      rows: [
+        ['{tab}', 'Presses Tab: jumps to the next box in a form.'],
+        ['{enter}', 'Presses Enter: submits a form or sends a message.'],
+        ['{tab*3}', 'Add *number to press a key several times in a row. Works on every key below.'],
+        ['{up} {down} {left} {right}', 'Arrow keys, e.g. to pick from a dropdown on a web page.'],
+        ['{esc} {home} {end} {backspace} {delete}', 'Other single keys: Esc, Home, End, Backspace, Delete (also {pageup}, {pagedown}).'],
+        ['{key:ctrl+s}', 'Any key or shortcut: ctrl, shift, alt, win (cmd on a Mac) plus a letter, number, F1–F12 or key name, joined with +.'],
+        ['{wait:500}', 'Pauses for that many milliseconds (1000 = 1 second, up to 10 seconds), e.g. while a page loads.']
       ]
     },
     {
@@ -1584,14 +1650,15 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
       {sections.map((sec) => (
         <div className="macro-sec" key={sec.title}>
           <h3 className="stats-h">{sec.title}</h3>
+          {sec.note && <p className="dim small macro-note">{sec.note}</p>}
           <table className="macro-table">
             <tbody>
               {sec.rows.map(([code, desc]) => (
-                <tr key={code} className={onInsert ? 'insertable' : ''} onClick={onInsert ? () => onInsert(code) : undefined}>
+                <tr key={code} className={onInsert ? 'insertable' : ''} onClick={onInsert ? () => onInsert(code.split(' ')[0]) : undefined}>
                   <td>
                     {onInsert
                       ? <button type="button" className="macro-chip" title={`Insert ${code} at the cursor`}
-                                onClick={(e) => { e.stopPropagation(); onInsert(code); }}>{code}</button>
+                                onClick={(e) => { e.stopPropagation(); onInsert(code.split(' ')[0]); }}>{code}</button>
                       : <code className="abbr">{code}</code>}
                   </td>
                   <td className="mac-desc">{desc}</td>
@@ -1624,7 +1691,7 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
           )}
       </div>
       <p className="dim small">
-        <code>{'{cursor}'}</code> works in plain-text snippets only. <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
+        <code>{'{cursor}'}</code> and the key macros work in plain-text snippets only (in a snippet that presses keys, <code>{'{cursor}'}</code> is ignored). <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
         trigger: <code>;sig</code> stays as written, <code>;Sig</code> Capitalizes it, and
         {' '}<code>;SIG</code> makes it ALL CAPS.
       </p>

@@ -15,9 +15,9 @@ export default function FillInForm() {
       setFields(f);
       setLabel(p.label || '');
       const init = {};
-      f.forEach((x) => { init[x.key] = x.def || ''; });
+      f.forEach((x) => { init[x.key] = x.type === 'toggle' ? !!x.def : (x.def || ''); });
       setValues(init);
-      setTimeout(() => { if (firstRef.current) { firstRef.current.focus(); firstRef.current.select && firstRef.current.select(); } }, 30);
+      setTimeout(() => { const el = firstRef.current; if (el) { el.focus(); if (el.select && el.tagName !== 'SELECT') el.select(); } }, 30);
     });
     return off;
   }, []);
@@ -44,10 +44,21 @@ export default function FillInForm() {
       </div>
       <div className="popup-body">
         {fields.length === 0 && <p className="dim small">No fields.</p>}
-        {fields.map((f, i) => (
+        {fields.map((f, i) => f.type === 'toggle' ? (
+          <label className="field field-check" key={f.key}>
+            <input type="checkbox" id={'fi-' + i} ref={i === 0 ? firstRef : null} checked={!!values[f.key]}
+                   onChange={(e) => set(f.key, e.target.checked)} />
+            <span>{f.label}</span>
+          </label>
+        ) : (
           <div className="field" key={f.key}>
             <label htmlFor={'fi-' + i}>{f.label}</label>
-            {f.multiline ? (
+            {f.type === 'choice' ? (
+              <select id={'fi-' + i} ref={i === 0 ? firstRef : null} value={values[f.key] || ''}
+                      onChange={(e) => set(f.key, e.target.value)}>
+                {(f.options || []).map((o) => <option key={o} value={o}>{o}</option>)}
+              </select>
+            ) : f.multiline ? (
               <textarea id={'fi-' + i} ref={i === 0 ? firstRef : null} rows={3} value={values[f.key] || ''}
                         onChange={(e) => set(f.key, e.target.value)} />
             ) : (

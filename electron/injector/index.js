@@ -9,7 +9,8 @@ try {
   impl = {
     supported: false,
     typeExpansion() {}, pasteExpansion() {},
-    eventCount: () => 0, pasteEventCount: () => 0
+    eventCount: () => 0, pasteEventCount: () => 0,
+    pressKeys: () => 0, keyEventCount: () => 0, isValidKey: () => false
   };
 }
 module.exports = impl;

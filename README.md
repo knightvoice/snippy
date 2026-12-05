@@ -9,7 +9,9 @@ tray and works in any app.
 - **Rich text snippets** with bold, italic, links, lists, **pictures and GIFs**
 - **Snippets inside snippets**: build a snippet out of other snippets with `{snippet:;sig}`
 - **Live preview** of exactly what a snippet will type, macros filled in
-- **Fill-in forms**, date math, clipboard, counters and other macros
+- **Automation snippets** that press Tab, Enter and shortcuts, so one abbreviation can fill a whole form
+- **Fill-in forms** with text boxes, dropdowns and checkboxes, plus date math, counters and other macros
+- **Clipboard history** of your last 10 copies, one hotkey away
 - **Trigger conflict warnings** before two abbreviations get in each other's way
 - **Undo / redo** for everything, drag-and-drop groups, folders and snippets
 - **Updates itself** on Windows and macOS
@@ -174,28 +176,61 @@ to insert it. Snippy fills them in when the snippet fires:
 | `{cursor}` | where the caret lands after expanding (plain-text snippets) |
 | `{field:Label}` · `{field:Label=default}` | a fill-in prompt (single line) |
 | `{area:Label}` | a fill-in prompt (multi-line box) |
+| `{choice:Title=Mr|Mrs|Ms}` | a dropdown in the fill-in form (first option is the default; `{choice:Yes|No}` without a label works too) |
+| `{toggle:Label}…{/toggle}` | a checkbox in the fill-in form: the text between the tags is only included when it's ticked (`{toggle:Label=on}` ticks it by default) |
 | `{snippet:ABBR}` | another snippet, inserted in place |
 
 **Smart case** (Preferences ▸ Expansion, on by default): triggers match regardless of case, and the
 output adapts to how you typed it: `;Sig` → *Capitalized*, `;SIG` → *UPPERCASE*. (Plain-text
 snippets only.)
 
-**Fill-in forms**: if an expansion contains `{field:…}` or `{area:…}`, typing the trigger pops up a
-small form; fill it in and the finished text is inserted into the app you were typing in. Works for
-rich snippets too.
+**Fill-in forms**: if an expansion contains `{field:…}`, `{area:…}`, `{choice:…}` or `{toggle:…}`,
+typing the trigger pops up a small form; fill it in and the finished text is inserted into the app you
+were typing in. Works for rich snippets too.
+
+### Automation: press keys from a snippet
+
+Plain-text snippets can also press keys, in order, between the bits of text they type:
+
+| Macro | Result |
+|---|---|
+| `{tab}` · `{enter}` | press Tab (next box in a form) / Enter (submit, send) |
+| `{up}` `{down}` `{left}` `{right}` | arrow keys |
+| `{esc}` `{home}` `{end}` `{backspace}` `{delete}` `{pageup}` `{pagedown}` | other single keys |
+| `{tab*3}` | add `*number` to press a key several times |
+| `{key:ctrl+s}` | any key or shortcut: `ctrl`, `shift`, `alt`, `win` (`cmd` on a Mac) + a letter, number, F1–F12 or key name |
+| `{wait:500}` | pause in milliseconds (up to 10 seconds), e.g. while a page loads |
+
+For example, `;addr` with `Alex Morgan{tab}12 High Street{tab}London{tab}SW1A 1AA{enter}` fills a
+checkout form's name, street, city and postcode boxes and submits it. Combine it with a fill-in
+form to type in what you entered. The live preview shows each key press as a small badge, so you can
+see exactly what will happen. In a snippet that presses keys, `{cursor}` is ignored.
+
+### Clipboard history
+
+Press **Ctrl+Alt+V** in any app to see the last 10 things you copied, text and pictures. Press
+**1–9, 0** or **Enter** to paste one straight into the app you're in, **Delete** to remove one, or
+**+** to turn copied text into a new snippet. Change the hotkey in *Preferences ▸ Hotkeys*, or switch
+history off in *Preferences ▸ General*.
+
+The history is kept in memory only: it's never saved to disk and is forgotten when Snippy quits.
+Copies from password managers that mark them private (KeePass, 1Password, Bitwarden and others) are
+skipped, and so is Snippy's own clipboard use while expanding snippets.
 
 **Quick-search popup**: set a global hotkey in *Preferences ▸ Hotkeys* to search your library from
 anywhere: type to filter, ↑/↓ to choose, Enter to insert.
 
 ## Preferences
 
-- **General**: light or dark theme, launch at login (optionally hidden in the tray), English
-  spell-check in the editor (right-click a flagged word for suggestions).
+- **General**: light or dark theme, launch at login (optionally hidden in the tray), clipboard
+  history on/off, English spell-check in the editor (right-click a flagged word for suggestions).
 - **Expansion**: type keystrokes (default) or clipboard paste, smart case, optional sound on expand.
-- **Hotkeys**: global shortcuts for quick search and to turn expansion on, off or toggle it.
+- **Hotkeys**: global shortcuts for clipboard history, quick search, and turning expansion on, off or toggling it.
 - **Apps**: expand in all apps, only a chosen set, or everywhere except a set.
 - **Updates**: current version, check for updates, check automatically on launch.
 - **Data**: open the folder where your snippets and backups are stored.
+- **Your Snippy**: your version, plus an overview of your library (snippets, groups, subfolders,
+  rich and picture snippets, fill-in forms, conflicts) and your usage.
 
 ## Keyboard shortcuts
 
@@ -219,7 +254,9 @@ Also listed in *Help ▸ Keyboard Shortcuts*.
   rewritten automatically every time you add or edit a snippet. Share that file, or copy it to
   another computer and import it with *File ▸ Import*. Rich snippets keep their pictures.
 - **Automatic backups** of the previous versions are kept in the `backups` subfolder.
-- **Export / Import** anytime from the **File** menu.
+- **Export / Import** anytime from the **File** menu. Import several files at once (Snippy, CSV,
+  Espanso): each CSV or Espanso file becomes a group named after the file, folded shut until you
+  open it.
 
 ## Privacy
 

@@ -38,6 +38,23 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('search-show', h);
     return () => ipcRenderer.removeListener('search-show', h);
   },
+  // clipboard history popup
+  pasteClip: (id) => ipcRenderer.invoke('paste-clip', id),
+  removeClip: (id) => ipcRenderer.invoke('remove-clip', id),
+  clearClips: () => ipcRenderer.invoke('clear-clips'),
+  closeClips: () => ipcRenderer.invoke('close-clips'),
+  clipToSnippet: (id) => ipcRenderer.invoke('clip-to-snippet', id),
+  openClips: () => ipcRenderer.invoke('open-clips'),
+  onClipsShow: (cb) => {
+    const h = (_e, p) => cb(p);
+    ipcRenderer.on('clips-show', h);
+    return () => ipcRenderer.removeListener('clips-show', h);
+  },
+  onNewSnippetFromText: (cb) => {
+    const h = (_e, t) => cb(t);
+    ipcRenderer.on('new-snippet-from-text', h);
+    return () => ipcRenderer.removeListener('new-snippet-from-text', h);
+  },
   onDataChanged: (cb) => {
     const h = (_e, d) => cb(d);
     ipcRenderer.on('data-changed', h);

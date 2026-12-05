@@ -99,10 +99,51 @@ function pasteEventCount(backspaces, caretLeft) {
   return backspaces * 2 + 4 + (caretLeft || 0) * 2; // ctrl down, v, ctrl up, + left arrows
 }
 
+// --- key presses for {tab}, {enter}, {key:ctrl+s} … ---
+const { parseCombo } = require('./keys');
+const KEYS = {
+  ctrl: 0x11, shift: 0x10, alt: 0x12, meta: 0x5B,
+  enter: 0x0D, tab: 0x09, escape: 0x1B, space: 0x20, backspace: 0x08, delete: 0x2E, insert: 0x2D,
+  up: 0x26, down: 0x28, left: 0x25, right: 0x27, home: 0x24, end: 0x23, pageup: 0x21, pagedown: 0x22
+};
+for (let i = 1; i <= 12; i++) KEYS['f' + i] = 0x6F + i;                       // F1..F12
+for (let c = 65; c <= 90; c++) KEYS[String.fromCharCode(c + 32)] = c;          // a..z
+for (let d = 0; d <= 9; d++) KEYS[String(d)] = 0x30 + d;                       // 0..9
+// Keys that need the "extended" flag so apps don't read them as numpad keys.
+const EXTENDED = new Set([0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x2E, 0x2D, 0x5B]);
+const KEYEVENTF_EXTENDEDKEY = 0x0001;
+
+function comboEvents(combo) {
+  const c = parseCombo(combo, KEYS);
+  if (!c) return null;
+  const ev = [];
+  const flag = (vk) => (EXTENDED.has(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+  for (const m of c.mods) ev.push(keyEvent(KEYS[m], 0, flag(KEYS[m])));
+  const vk = KEYS[c.key];
+  ev.push(keyEvent(vk, 0, flag(vk)));
+  ev.push(keyEvent(vk, 0, flag(vk) | KEYEVENTF_KEYUP));
+  for (const m of [...c.mods].reverse()) ev.push(keyEvent(KEYS[m], 0, flag(KEYS[m]) | KEYEVENTF_KEYUP));
+  return ev;
+}
+function isValidKey(combo) { return !!parseCombo(combo, KEYS); }
+// Number of events pressKeys will emit (0 if the combo isn't understood).
+function keyEventCount(combo, times = 1) { const ev = comboEvents(combo); return ev ? ev.length * times : 0; }
+// Press a combo like "tab", "enter" or "ctrl+shift+s", `times` times in a row.
+function pressKeys(combo, times = 1) {
+  const one = comboEvents(combo);
+  if (!one) return 0;
+  const ev = [];
+  for (let i = 0; i < times; i++) ev.push(...one);
+  return SendInput(ev.length, ev, koffi.sizeof(INPUT));
+}
+
 module.exports = {
   supported: true,
   typeExpansion,
   pasteExpansion,
   eventCount,
-  pasteEventCount
+  pasteEventCount,
+  pressKeys,
+  keyEventCount,
+  isValidKey
 };

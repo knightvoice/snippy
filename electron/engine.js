@@ -12,6 +12,8 @@ const path = require('node:path');
 const injector = require('./injector');
 const activeapp = require('./activeapp');
 const filedrop = require('./filedrop');
+const cliphistory = require('./cliphistory');
+const quietClip = () => cliphistory.quiet(1500); // Snippy's own clipboard use isn't history
 
 // Expansions at/over this length (or containing a newline) are inserted
 // atomically via the clipboard instead of typed key-by-key, so they appear in
@@ -70,33 +72,109 @@ function classify(e) {
 
 const FIELD_RE = /\{(field|area):([^}=]+)(?:=([^}]*))?\}/g;
 
-// Parse {field:Label} / {field:Label=default} / {area:Label} placeholders.
-// Returns a de-duplicated list in first-seen order.
+// {choice:Label=Option A|Option B} (or just {choice:A|B|C}) -> a dropdown.
+const CHOICE_RE = /\{choice:([^}]*)\}/gi;
+// {toggle:Label}…{/toggle} (or {toggle:Label=on}…) -> a checkbox that keeps or
+// drops the text between the tags.
+const TOGGLE_RE = /\{toggle:([^}=]+)(?:=([^}]*))?\}([\s\S]*?)\{\/toggle\}/gi;
+
+function parseChoice(body) {
+  const s = String(body || '');
+  const eq = s.indexOf('=');
+  const labelled = eq > 0 && s.indexOf('|') > eq;
+  const label = labelled ? s.slice(0, eq).trim() : '';
+  const options = (labelled ? s.slice(eq + 1) : s).split('|').map((o) => o.trim()).filter(Boolean);
+  return { key: 'choice:' + (label || options.join('|')), label: label || 'Choose one', options };
+}
+const isOn = (v) => /^(on|yes|true|1|checked)$/i.test(String(v || '').trim());
+
+// Parse every fill-in placeholder: {field:…}, {area:…}, {choice:…}, {toggle:…}.
+// Returns a de-duplicated list in the order they appear in the snippet.
 function parseFields(raw) {
-  const out = [];
-  const seen = new Set();
-  if (!raw) return out;
-  FIELD_RE.lastIndex = 0;
+  const found = [];
+  if (!raw) return found;
   let m;
+  FIELD_RE.lastIndex = 0;
   while ((m = FIELD_RE.exec(raw))) {
     const key = (m[2] || '').trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push({ key, label: key, def: m[3] != null ? m[3] : '', multiline: m[1].toLowerCase() === 'area' });
+    if (key) found.push({ at: m.index, key, label: key, def: m[3] != null ? m[3] : '', type: m[1].toLowerCase() === 'area' ? 'area' : 'text', multiline: m[1].toLowerCase() === 'area' });
   }
-  return out;
-}
-
-// Replace {field:...}/{area:...} with the user's submitted values.
-function fillTemplate(template, values, rich) {
-  if (!template) return '';
-  return template.replace(FIELD_RE, (m, type, label, def) => {
-    const key = (label || '').trim();
-    const v = values && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined;
-    const out = (v != null && v !== '') ? v : (def != null ? def : '');
-    return rich ? textToHtml(out) : out;
+  CHOICE_RE.lastIndex = 0;
+  while ((m = CHOICE_RE.exec(raw))) {
+    const c = parseChoice(m[1]);
+    if (c.options.length) found.push({ at: m.index, key: c.key, label: c.label, def: c.options[0], type: 'choice', options: c.options });
+  }
+  TOGGLE_RE.lastIndex = 0;
+  while ((m = TOGGLE_RE.exec(raw))) {
+    const label = (m[1] || '').trim();
+    if (label) found.push({ at: m.index, key: 'toggle:' + label, label, def: isOn(m[2]), type: 'toggle' });
+  }
+  const seen = new Set();
+  return found.sort((a, b) => a.at - b.at).filter((f) => {
+    if (seen.has(f.key)) return false;
+    seen.add(f.key);
+    delete f.at;
+    return true;
   });
 }
+
+// Replace every fill-in placeholder with the user's values (or its default).
+function fillTemplate(template, values, rich) {
+  if (!template) return '';
+  const has = (k) => values && Object.prototype.hasOwnProperty.call(values, k);
+  let out = template.replace(TOGGLE_RE, (m, label, def, inner) => {
+    const key = 'toggle:' + label.trim();
+    return (has(key) ? !!values[key] : isOn(def)) ? inner : '';
+  });
+  out = out.replace(CHOICE_RE, (m, body) => {
+    const c = parseChoice(body);
+    const v = has(c.key) && values[c.key] != null && values[c.key] !== '' ? String(values[c.key]) : (c.options[0] || '');
+    return rich ? textToHtml(v) : v;
+  });
+  return out.replace(FIELD_RE, (m, type, label, def) => {
+    const key = (label || '').trim();
+    const v = has(key) ? values[key] : undefined;
+    const val = (v != null && v !== '') ? v : (def != null ? def : '');
+    return rich ? textToHtml(val) : val;
+  });
+}
+
+// ------------------------------------------------------------------
+// Automation macros: key presses and pauses inside a plain-text snippet.
+//   {tab} {enter} {esc} {up} {down} {left} {right} {home} {end}
+//   {backspace} {delete}   — optionally repeated: {tab*3}
+//   {key:ctrl+s}           — any key or shortcut (cmd+… on a Mac)
+//   {wait:500}             — pause, in milliseconds (max 10 s)
+// ------------------------------------------------------------------
+const NAMED_KEYS = 'tab|enter|esc|escape|up|down|left|right|home|end|backspace|delete|pageup|pagedown';
+const ACTION_RE = new RegExp(`\\{(${NAMED_KEYS})(?:\\*(\\d+))?\\}|\\{key:([^}*]+)(?:\\*(\\d+))?\\}|\\{wait:(\\d+)\\}`, 'gi');
+const MAX_WAIT_MS = 10000;
+const MAX_REPEAT = 50;
+
+function hasActions(text) { ACTION_RE.lastIndex = 0; return ACTION_RE.test(text || ''); }
+
+// Split rendered text into steps: { type:'text', text } | { type:'key', combo, times } | { type:'wait', ms }.
+// A {key:…} the injector doesn't understand stays as literal text, so the mistake is visible.
+function splitActions(text) {
+  const steps = [];
+  const pushText = (t) => { if (!t) return; const last = steps[steps.length - 1]; if (last && last.type === 'text') last.text += t; else steps.push({ type: 'text', text: t }); };
+  let i = 0, m;
+  ACTION_RE.lastIndex = 0;
+  while ((m = ACTION_RE.exec(text || ''))) {
+    pushText(text.slice(i, m.index));
+    i = m.index + m[0].length;
+    if (m[5] != null) { steps.push({ type: 'wait', ms: Math.min(MAX_WAIT_MS, parseInt(m[5], 10) || 0) }); continue; }
+    const combo = (m[1] || m[3] || '').trim();
+    const times = Math.max(1, Math.min(MAX_REPEAT, parseInt(m[2] || m[4] || '1', 10) || 1));
+    if (injector.isValidKey && injector.isValidKey(combo)) steps.push({ type: 'key', combo, times });
+    else pushText(m[0]);
+  }
+  pushText((text || '').slice(i));
+  return steps;
+}
+// Text with the automation macros removed (for stats and plain-text copies).
+function stripActions(text) { return String(text || '').replace(ACTION_RE, ''); }
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ------------------------------------------------------------------
 // Rich text helpers. A rich snippet stores HTML in snip.html (plus a plain-text
@@ -183,7 +261,10 @@ function renderTemplate(raw, ctx) {
   let out = applyMacros(raw, ctx);
   let caretLeft = 0;
   // {cursor} can't be placed reliably inside pasted rich text; drop it there.
-  if (ctx && ctx.rich) return { text: out.replace(/\{cursor\}/gi, ''), caretLeft: 0 };
+  // Key macros only work in plain text, so rich snippets drop them too.
+  if (ctx && ctx.rich) return { text: stripActions(out).replace(/\{cursor\}/gi, ''), caretLeft: 0 };
+  // With key presses in play the caret moves around, so {cursor} is ignored.
+  if (hasActions(out)) return { text: out.replace(/\{cursor\}/gi, ''), caretLeft: 0 };
   if (/\{cursor\}/i.test(out)) {
     const MARK = '\u0000';
     let placed = false;
@@ -345,16 +426,68 @@ class Engine {
   // fill-ins show their default (or [Label]). Used by the editor's live preview.
   preview(snip) {
     const { raw, rich } = this.source(snip);
-    const filled = raw.replace(FIELD_RE, (m, type, label, def) => {
-      const v = def != null && def !== '' ? def : '[' + label.trim() + ']';
-      return rich ? textToHtml(v) : v;
-    });
+    // Empty text fields show as [Label]; choices show their first option and
+    // checkboxes their default.
+    const values = {};
+    for (const f of parseFields(raw)) {
+      if (f.type === 'text' || f.type === 'area') values[f.key] = f.def !== '' ? f.def : '[' + f.label + ']';
+    }
+    const filled = fillTemplate(raw, values, rich);
     const next = (this.counters[snip.id] || 0) + 1;
     const out = renderTemplate(filled, { rich, counter: () => next });
     if (rich) return { rich: true, html: out.text, text: htmlToText(out.text) };
     const t = out.text;
     const pos = t.length - out.caretLeft;
     return { rich: false, text: t, cursorAt: /\{cursor\}/i.test(filled) ? pos : -1 };
+  }
+
+  // Run an automation snippet: erase the trigger, then type text, press keys
+  // and pause in order. Each step arms the suppression counter right before it
+  // injects, so Snippy never reacts to its own key presses. Typing by the user
+  // isn't matched while it runs.
+  async runSequence(backspaces, text) {
+    const steps = splitActions(text);
+    const prev = clipboard.readText();
+    let usedClipboard = false;
+    this.busy = true;
+    try {
+      if (backspaces) {
+        this.suppress += injector.eventCount(backspaces, '');
+        this._armSuppress();
+        injector.typeExpansion(backspaces, '');
+        await delay(25);
+      }
+      for (const st of steps) {
+        if (st.type === 'wait') { await delay(st.ms); continue; }
+        if (st.type === 'key') {
+          this.suppress += injector.keyEventCount(st.combo, st.times);
+          this._armSuppress();
+          injector.pressKeys(st.combo, st.times);
+          await delay(60); // let the app react (move focus, open a menu…)
+          continue;
+        }
+        const t = st.text;
+        if (!t) continue;
+        if (this.method === 'paste' || t.length >= SMOOTH_PASTE_THRESHOLD || /\n/.test(t)) {
+          quietClip(), clipboard.writeText(t);
+          usedClipboard = true;
+          await delay(30);
+          this.suppress += injector.pasteEventCount(0, 0);
+          this._armSuppress();
+          injector.pasteExpansion(0, 0);
+          await delay(90); // the paste has to land before the next key press
+        } else {
+          this.suppress += injector.eventCount(0, t, 0);
+          this._armSuppress();
+          injector.typeExpansion(0, t, 0);
+          await delay(25);
+        }
+      }
+    } finally {
+      this.busy = false;
+      this.buffer = '';
+      if (usedClipboard) setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 300);
+    }
   }
 
   // Let main add to the suppression counter for keystrokes it injects itself
@@ -403,7 +536,7 @@ class Engine {
     if (this.suppress > 0) { this.suppress--; return; }
     if (!isDown) return;               // buffer logic runs on keydown only
     if (!this.enabled) return;
-    if (this.paused) { this.buffer = ''; return; } // a popup is open
+    if (this.paused || this.busy) { this.buffer = ''; return; } // a popup is open / a sequence is running
 
     const info = classify(e);
     if (!info) return;
@@ -473,7 +606,7 @@ class Engine {
         this.suppress += injector.pasteEventCount(backspaces, 0);
         this._armSuppress();
         injector.pasteExpansion(backspaces, 0);
-        setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 400);
+        setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 400);
       }, INJECT_DELAY_MS);
       console.log(`[engine] expanded "${typed}" -> rich (${html.length} bytes html)`);
       const info = { ...this.lastExpansion, chars: text.length, savedChars: Math.max(0, text.length - backspaces) };
@@ -481,6 +614,16 @@ class Engine {
       return;
     }
     if (this.smartCase) text = adaptCase(text, typed, snip.abbreviation);
+
+    // Automation snippet: type, press keys and pause step by step.
+    if (hasActions(text)) {
+      setTimeout(() => { this.runSequence(backspaces, text).catch((e) => console.error('[engine] sequence failed:', e && e.message)); }, INJECT_DELAY_MS);
+      const visible = stripActions(text);
+      console.log(`[engine] expanded "${typed}" -> sequence of ${splitActions(text).length} steps`);
+      const info = { ...this.lastExpansion, chars: visible.length, savedChars: Math.max(0, visible.length - backspaces) };
+      if (this.onExpand) { try { this.onExpand(info); } catch {} }
+      return;
+    }
 
     const usePaste = this.method === 'paste'
       || text.length >= SMOOTH_PASTE_THRESHOLD
@@ -492,12 +635,12 @@ class Engine {
     // miscounted against our own injected events.
     if (usePaste && injector.pasteExpansion) {
       const prev = clipboard.readText();
-      clipboard.writeText(text); // stage it now so the clipboard has time to settle
+      quietClip(), clipboard.writeText(text); // stage it now so the clipboard has time to settle
       setTimeout(() => {
         this.suppress += injector.pasteEventCount(backspaces, caretLeft);
         this._armSuppress();
         injector.pasteExpansion(backspaces, caretLeft);
-        setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 300);
+        setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 300);
       }, INJECT_DELAY_MS);
     } else {
       setTimeout(() => {
@@ -568,6 +711,7 @@ function richClipboard(html, text) {
 // snippets, otherwise HTML + plain text (+ image).
 function writeRichClipboard(html, text, hwnd) {
   const payload = richClipboard(html, text);
+  quietClip();
   if (payload.files && filedrop.writeFiles(payload.files, hwnd)) return;
   delete payload.files;
   clipboard.write(payload);
@@ -586,3 +730,6 @@ module.exports.htmlToText = htmlToText;
 module.exports.wrapHtml = wrapHtml;
 module.exports.richClipboard = richClipboard;
 module.exports.writeRichClipboard = writeRichClipboard;
+module.exports.hasActions = hasActions;
+module.exports.splitActions = splitActions;
+module.exports.stripActions = stripActions;
