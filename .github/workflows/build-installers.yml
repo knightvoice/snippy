@@ -12,7 +12,25 @@ on:
       - 'v*'
 
 jobs:
+  # Create the tag's Release once, before the builds start. Otherwise the Mac
+  # and Windows jobs both create one at the same moment and the release ends
+  # up split in two (Mac files in one, Windows files in the other).
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create release for the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "${TAG#v}" --notes ""
+
   build:
+    needs: release
     strategy:
       fail-fast: false
       matrix:
