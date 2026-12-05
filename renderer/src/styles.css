@@ -595,9 +595,27 @@ body.popup { background: transparent; }
 /* ---------------------------------------------------------------------------
    v0.1.6: preference tab emoji, Your Snippy overview
    ------------------------------------------------------------------------- */
-.prefs-tab { display: flex; align-items: center; gap: 8px; }
-.prefs-emoji { width: 18px; text-align: center; font-size: 14px; line-height: 1;
-  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+.prefs-tab { display: flex; align-items: center; gap: 9px; }
+.prefs-ic { width: 24px; height: 24px; flex: none; display: grid; place-items: center; border-radius: 7px;
+  color: var(--tint); background: color-mix(in srgb, var(--tint) 14%, transparent);
+  transition: background .15s, color .15s; }
+.prefs-tab.on .prefs-ic { color: var(--on-accent); background: var(--accent); }
+.tint-slate  { --tint: #94a3b8; }
+.tint-amber  { --tint: #f59e0b; }
+.tint-violet { --tint: #a78bfa; }
+.tint-sky    { --tint: #38bdf8; }
+.tint-green  { --tint: #34d399; }
+.tint-rose   { --tint: #fb7185; }
+.tint-teal   { --tint: #2dd4bf; }
+.theme-light .tint-slate  { --tint: #64748b; }
+.theme-light .tint-amber  { --tint: #d97706; }
+.theme-light .tint-violet { --tint: #7c3aed; }
+.theme-light .tint-sky    { --tint: #0284c7; }
+.theme-light .tint-green  { --tint: #059669; }
+.theme-light .tint-rose   { --tint: #e11d48; }
+.theme-light .tint-teal   { --tint: #0f766e; }
+.ys-h { display: flex; align-items: center; gap: 6px; }
+.ys-h .icon { color: var(--accent-text); }
 .ys-head { display: flex; align-items: center; gap: 14px; }
 .ys-head > div { flex: 1; min-width: 0; }
 .ys-title { margin: 0 0 2px; font-size: 16px; color: var(--text); text-transform: none; letter-spacing: 0; }

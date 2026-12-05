@@ -1143,11 +1143,15 @@ function PrefRow({ title, hint, children, as = 'div' }) {
   );
 }
 
-const PREF_TABS = ['Your Snippy', 'General', 'Expansion', 'Hotkeys', 'Apps', 'Updates', 'Data'];
-const PREF_EMOJI = { 'Your Snippy': '✂️', General: '⚙️', Expansion: '⚡', Hotkeys: '⌨️', Apps: '🧩', Updates: '🔄', Data: '💾' };
+const PREF_TABS = ['General', 'Expansion', 'Hotkeys', 'Apps', 'Updates', 'Data', 'Your Snippy'];
+// Tab icon + its tint (a CSS colour variable defined in styles.css).
+const PREF_ICON = {
+  General: ['settings', 'slate'], Expansion: ['zap', 'amber'], Hotkeys: ['keyboard', 'violet'],
+  Apps: ['grid', 'sky'], Updates: ['refresh', 'green'], Data: ['database', 'rose'], 'Your Snippy': ['sparkles', 'teal']
+};
 
 function Preferences({ settings, platform, version, groups = [], stats = {}, conflictCount = 0, onOpenStats, onChange, onClose }) {
-  const [tab, setTab] = useState('Your Snippy');
+  const [tab, setTab] = useState('General');
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
   const [loadingApps, setLoadingApps] = useState(false);
@@ -1192,7 +1196,7 @@ function Preferences({ settings, platform, version, groups = [], stats = {}, con
         {PREF_TABS.map((t) => (
           <button key={t} type="button" role="tab" data-tab={t} aria-selected={tab === t} tabIndex={tab === t ? 0 : -1}
                   className={`prefs-tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
-            <span className="prefs-emoji" aria-hidden="true">{PREF_EMOJI[t]}</span>{t}
+            <span className={`prefs-ic tint-${PREF_ICON[t][1]}`} aria-hidden="true"><Icon name={PREF_ICON[t][0]} size={14} stroke={2} /></span>{t}
           </button>
         ))}
       </div>
@@ -1387,7 +1391,7 @@ function YourSnippy({ version, groups, stats, conflictCount, upd, onUpdates, onO
       </section>
 
       <section className="pref-sec">
-        <h3>📚 Your library</h3>
+        <h3 className="ys-h"><Icon name="library" size={14} stroke={2} /> Your library</h3>
         <div className="stats-cards">
           <Tile n={info.snippets} label={info.snippets === 1 ? 'Snippet' : 'Snippets'} />
           <Tile n={info.groups} label={info.groups === 1 ? 'Group' : 'Groups'} />
@@ -1408,7 +1412,7 @@ function YourSnippy({ version, groups, stats, conflictCount, upd, onUpdates, onO
       </section>
 
       <section className="pref-sec">
-        <h3>📊 Usage</h3>
+        <h3 className="ys-h"><Icon name="chart" size={14} stroke={2} /> Usage</h3>
         <table className="lib-table">
           <tbody>
             <Row label="Expansions" value={expansions.toLocaleString()} />
