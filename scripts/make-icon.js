@@ -1,7 +1,8 @@
 // Dependency-free icon generator.
 //  - assets/icon.png  (32x32)  — tray / window icon
-//  - assets/icon.ico  (256x256) — Windows installer / exe icon
-// Draws an indigo rounded square with a white ">>" chevron mark.
+//  - assets/icon.ico  (16–256px) — Windows installer / exe icon
+//  - assets/icon.icns (16–1024px) — macOS app icon
+// Draws the Snippy mark: teal rounded square with a dark ">>" chevron.
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
@@ -31,47 +32,58 @@ function chunk(type, data) {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-// Render an RGBA PNG of the given size. Geometry scales from the original 32px.
+// Render an RGBA PNG of the given size — the same mark as the in-app logo:
+// a teal rounded square with a dark double chevron (Lucide "chevrons-right"
+// geometry, 24-unit grid, stroke 2.5, round caps). 4x4 supersampling gives
+// smooth anti-aliased edges at every size.
+const BG = [0x2d, 0xd4, 0xbf];   // --accent
+const FG = [0x03, 0x28, 0x24];   // --on-accent
+const SEGMENTS = [               // [x1, y1, x2, y2] in the 24-unit icon grid
+  [6, 7, 11, 12], [11, 12, 6, 17],
+  [13, 7, 18, 12], [18, 12, 13, 17]
+];
+
 function buildPng(size) {
-  const s = size / 32;
-  const radius = 7 * s;
-  const half = 16 * s;     // vertical/horizontal center
-  const markW = 6 * s;     // chevron stroke length
-  const tol = 1.6 * s;     // stroke half-thickness
+  const radius = size * 0.26;            // matches .logo-mark border-radius
+  const glyph = size * 0.64;             // icon box inside the square
+  const unit = glyph / 24;
+  const off = (size - glyph) / 2;
+  const halfW = (2.6 * unit) / 2;        // stroke half-width (a touch heavier than UI)
 
   function inRounded(x, y) {
-    const minx = radius, maxx = size - 1 - radius, miny = radius, maxy = size - 1 - radius;
-    let cx = x, cy = y;
-    if (x < minx) cx = minx; else if (x > maxx) cx = maxx;
-    if (y < miny) cy = miny; else if (y > maxy) cy = maxy;
+    const minx = radius, maxx = size - radius, miny = radius, maxy = size - radius;
+    const cx = Math.min(Math.max(x, minx), maxx), cy = Math.min(Math.max(y, miny), maxy);
     const dx = x - cx, dy = y - cy;
     return dx * dx + dy * dy <= radius * radius;
   }
-  // two ">" chevrons
-  function isMark(x, y) {
-    for (const oxBase of [9, 16]) {
-      const ox = oxBase * s;
-      if (x >= ox && x <= ox + markW) {
-        const d1 = Math.abs((y - half) - (x - ox)); // down-right stroke
-        const d2 = Math.abs((half - y) - (x - ox)); // up-right stroke
-        if (y <= half && d2 <= tol) return true;
-        if (y >= half && d1 <= tol) return true;
-      }
-    }
-    return false;
+  function segDist(px, py, [x1, y1, x2, y2]) {
+    const ax = off + x1 * unit, ay = off + y1 * unit, bx = off + x2 * unit, by = off + y2 * unit;
+    const vx = bx - ax, vy = by - ay;
+    const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)));
+    const dx = px - (ax + t * vx), dy = py - (ay + t * vy);
+    return Math.sqrt(dx * dx + dy * dy);
   }
+  const isMark = (x, y) => SEGMENTS.some((sg) => segDist(x, y, sg) <= halfW);
 
+  const SS = 4;
   const raw = Buffer.alloc(size * (size * 4 + 1)); // +1 filter byte per row
   let o = 0;
   for (let y = 0; y < size; y++) {
     raw[o++] = 0; // filter type 0
     for (let x = 0; x < size; x++) {
-      let r = 0, g = 0, b = 0, a = 0;
-      if (inRounded(x, y)) {
-        if (isMark(x, y)) { r = 255; g = 255; b = 255; a = 255; }
-        else { r = 0x4f; g = 0x46; b = 0xe5; a = 255; }
+      let cover = 0, mark = 0;
+      for (let sy = 0; sy < SS; sy++) for (let sx = 0; sx < SS; sx++) {
+        const px = x + (sx + 0.5) / SS, py = y + (sy + 0.5) / SS;
+        if (!inRounded(px, py)) continue;
+        cover++;
+        if (isMark(px, py)) mark++;
       }
-      raw[o++] = r; raw[o++] = g; raw[o++] = b; raw[o++] = a;
+      if (!cover) { raw[o++] = 0; raw[o++] = 0; raw[o++] = 0; raw[o++] = 0; continue; }
+      const m = mark / cover;
+      raw[o++] = Math.round(BG[0] + (FG[0] - BG[0]) * m);
+      raw[o++] = Math.round(BG[1] + (FG[1] - BG[1]) * m);
+      raw[o++] = Math.round(BG[2] + (FG[2] - BG[2]) * m);
+      raw[o++] = Math.round(255 * cover / (SS * SS));
     }
   }
 
@@ -109,22 +121,26 @@ function buildIcns(entries) {
   return Buffer.concat([header, ...parts]);
 }
 
-// Wrap a 256x256 PNG as a single-image .ico (Vista+ accepts PNG-compressed entries).
-function pngToIco(png) {
+// Wrap several PNGs into one .ico (Vista+ accepts PNG-compressed entries), so
+// Windows picks a crisp image for the taskbar, title bar and Explorer.
+function pngsToIco(images) {
   const header = Buffer.alloc(6);
   header.writeUInt16LE(0, 0); // reserved
   header.writeUInt16LE(1, 2); // type: icon
-  header.writeUInt16LE(1, 4); // image count
-  const entry = Buffer.alloc(16);
-  entry[0] = 0;  // width 0 => 256
-  entry[1] = 0;  // height 0 => 256
-  entry[2] = 0;  // palette
-  entry[3] = 0;  // reserved
-  entry.writeUInt16LE(1, 4);           // color planes
-  entry.writeUInt16LE(32, 6);          // bits per pixel
-  entry.writeUInt32LE(png.length, 8);  // size of image data
-  entry.writeUInt32LE(6 + 16, 12);     // offset to image data
-  return Buffer.concat([header, entry, png]);
+  header.writeUInt16LE(images.length, 4);
+  let offset = 6 + 16 * images.length;
+  const entries = images.map(({ size, png }) => {
+    const e = Buffer.alloc(16);
+    e[0] = size >= 256 ? 0 : size; // 0 => 256
+    e[1] = size >= 256 ? 0 : size;
+    e.writeUInt16LE(1, 4);          // color planes
+    e.writeUInt16LE(32, 6);         // bits per pixel
+    e.writeUInt32LE(png.length, 8);
+    e.writeUInt32LE(offset, 12);
+    offset += png.length;
+    return e;
+  });
+  return Buffer.concat([header, ...entries, ...images.map((i) => i.png)]);
 }
 
 const outDir = path.join(__dirname, '..', 'assets');
@@ -134,8 +150,7 @@ const png32 = buildPng(32);
 fs.writeFileSync(path.join(outDir, 'icon.png'), png32);
 console.log('wrote', path.join(outDir, 'icon.png'), png32.length, 'bytes');
 
-const png256 = buildPng(256);
-const ico = pngToIco(png256);
+const ico = pngsToIco([16, 24, 32, 48, 64, 128, 256].map((size) => ({ size, png: buildPng(size) })));
 fs.writeFileSync(path.join(outDir, 'icon.ico'), ico);
 console.log('wrote', path.join(outDir, 'icon.ico'), ico.length, 'bytes');
 

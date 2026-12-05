@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import MenuBar from './MenuBar.jsx';
 import { Modal, HotkeyInput, Toggle } from './components.jsx';
+import Icon, { LogoMark } from './icons.jsx';
+import RichEditor from './RichEditor.jsx';
+import { textToHtml, htmlToText, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
 
 const localId = (p = 's') => p + '-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 
@@ -58,6 +61,13 @@ export default function App() {
   const [lastExpanded, setLastExpanded] = useState(null); // { id, groupId }
   const [saveState, setSaveState] = useState('idle'); // 'idle' | 'saving' | 'saved'
   const [draggingId, setDraggingId] = useState(null); // group being drag-reordered
+  const [draggingSnip, setDraggingSnip] = useState(null); // { id, gid } snippet being dragged to another group
+  const [preview, setPreview] = useState(null);       // live preview of the open snippet
+  const [macroFocus, setMacroFocus] = useState(null); // section to scroll to in All macros
+  const redoStack = useRef([]);
+  const [redoCount, setRedoCount] = useState(0);
+  const richRef = useRef(null);
+  const skipNextRecord = useRef(false);
   const [sidebarW, setSidebarW] = useState(340);      // resizable snippet-list width
   const [resizing, setResizing] = useState(false);
   const sidebarWRef = useRef(340);
@@ -71,6 +81,7 @@ export default function App() {
   const savedTimer = useRef(null);
   const expansionRef = useRef(null);
   const caretRef = useRef(null); // last caret {start,end} in the expansion box
+  const searchRef = useRef(null);
   const dataRef = useRef(data);
   dataRef.current = data;
   const selRef = useRef(sel);
@@ -105,7 +116,7 @@ export default function App() {
     offUpd = window.api.onUpdateStatus((s) => {
       if (!s || showPrefsRef.current) return;
       if (s.status === 'checking') showToast('Checking for updates…');
-      else if (s.status === 'none') showToast('You’re on the latest version 🎉');
+      else if (s.status === 'none') showToast('You’re on the latest version');
       else if (s.status === 'error') showToast('Update check failed');
       else if (s.status === 'dev') showToast('Updates only work in the installed app');
     });
@@ -141,10 +152,12 @@ export default function App() {
   // --- unified undo ---------------------------------------------------------
   // One history for everything: a snapshot captures the whole document, the
   // selection, and the in-progress editor draft, taken *before* a change.
-  function pushUndo() {
-    undoStack.current.push({ data: dataRef.current, sel: selRef.current, draft: draftRef.current });
+  const snapshot = () => ({ data: dataRef.current, sel: selRef.current, draft: draftRef.current });
+  function pushUndo(keepRedo) {
+    undoStack.current.push(snapshot());
     if (undoStack.current.length > 250) undoStack.current.shift();
     setUndoCount(undoStack.current.length);
+    if (!keepRedo && redoStack.current.length) { redoStack.current = []; setRedoCount(0); } // a new change ends the redo trail
   }
   // A discrete action (delete, duplicate, insert macro, import…): always one step.
   function recordDiscrete() { pushUndo(); lastEditAt.current = null; lastEditKey.current = null; }
@@ -186,6 +199,11 @@ export default function App() {
   function insertMacro(token) {
     if (!liveDraft) return;
     recordDiscrete();
+    if (liveDraft.format === 'rich') {
+      skipNextRecord.current = true; // the editor's change event is part of this one step
+      if (richRef.current) richRef.current.insertText(token);
+      return;
+    }
     const cur = liveDraft.expansion || '';
     const c = caretRef.current || { start: cur.length, end: cur.length };
     const start = Math.min(c.start, cur.length);
@@ -295,17 +313,34 @@ export default function App() {
   function deleteGroup(gid) { setConfirmGid(gid); }
 
   // Render the group tree for a given parent, depth-first.
+  // While searching, a group is shown only if it or something nested in it matches.
+  function snippetMatches(s, q) {
+    return (s.abbreviation || '').toLowerCase().includes(q) ||
+      (s.label || '').toLowerCase().includes(q) ||
+      (s.expansion || '').toLowerCase().includes(q);
+  }
+  function subtreeMatches(gid, q) {
+    for (const id of groupDescendants(gid)) {
+      const g = groups.find((x) => x.id === id);
+      if (g && (g.snippets || []).some((s) => snippetMatches(s, q))) return true;
+    }
+    return false;
+  }
+
   function renderGroups(parentId, depth) {
     const ids = new Set(groups.map((g) => g.id));
+    const q = filter.trim().toLowerCase();
     const kids = groups.filter((g) => {
       const pid = (g.parentId && ids.has(g.parentId)) ? g.parentId : null;
-      return pid === (parentId || null);
+      return pid === (parentId || null) && (!q || subtreeMatches(g.id, q));
     });
     return kids.map((g) => (
       <GroupBlock
-        key={g.id} group={g} depth={depth} sortBy={settings.sortBy} filter={filter}
+        key={g.id} group={g} depth={depth} sortBy={settings.sortBy} filter={filter.trim()}
+        isCurrent={!!selectedGroup && selectedGroup.id === g.id && !selectedSnippet}
         selectedId={sel.snippetId}
         draggingId={draggingId} setDraggingId={setDraggingId} onMoveGroupTo={moveGroupTo}
+        draggingSnip={draggingSnip} setDraggingSnip={setDraggingSnip} onMoveSnippet={moveSnippet} conflicts={conflicts}
         onAddSubfolder={() => addGroup(g.id)}
         onSelect={(s) => selectSnippet(g.id, s)}
         onRename={(name) => renameGroup(g.id, name)}
@@ -358,17 +393,48 @@ export default function App() {
     showToast('Deleted — Ctrl+Z to restore');
   }
 
+  // Move a snippet into another group (drag & drop, or the editor's Group menu).
+  function moveSnippet(snipId, toGid) {
+    const from = groups.find((g) => (g.snippets || []).some((s) => s.id === snipId));
+    const to = groups.find((g) => g.id === toGid);
+    if (!from || !to || from.id === to.id) return;
+    clearTimeout(saveTimer.current); // fold any unsaved edits into the move itself
+    recordDiscrete();
+    let snip = from.snippets.find((s) => s.id === snipId);
+    if (draft && draft.id === snipId) snip = { ...snip, ...draft, updatedAt: Date.now() };
+    commit({ ...data, groups: groups.map((g) => {
+      if (g.id === from.id) return { ...g, snippets: g.snippets.filter((s) => s.id !== snipId) };
+      if (g.id === to.id) return { ...g, snippets: [...g.snippets, snip] };
+      return g;
+    }) });
+    if (sel.snippetId === snipId) { setSel({ groupId: to.id, snippetId: snipId }); setDraft({ ...snip }); }
+    showToast(`Moved to “${to.name}”`);
+  }
+
   function undo() {
     const snap = undoStack.current.pop();
     setUndoCount(undoStack.current.length);
     if (!snap) { showToast('Nothing to undo'); return; }
+    redoStack.current.push(snapshot());
+    setRedoCount(redoStack.current.length);
+    restoreSnapshot(snap, 'Undone');
+  }
+  function redo() {
+    const snap = redoStack.current.pop();
+    setRedoCount(redoStack.current.length);
+    if (!snap) { showToast('Nothing to redo'); return; }
+    pushUndo(true);
+    restoreSnapshot(snap, 'Redone');
+  }
+  function restoreSnapshot(snap, msg) {
+    clearTimeout(saveTimer.current);
     skipAutosave.current = true;          // the restore itself isn't a new edit
     lastEditAt.current = null; lastEditKey.current = null;
     setData(snap.data);
     window.api.saveData(snap.data);
     setSel(snap.sel || { groupId: null, snippetId: null });
     setDraft(snap.draft || null);
-    showToast('Undone');
+    showToast(msg);
     // drop the caret at the end of the restored expansion
     requestAnimationFrame(() => {
       const el = expansionRef.current;
@@ -439,6 +505,7 @@ export default function App() {
     ],
     Edit: [
       { label: 'Undo', accel: 'Ctrl+Z', disabled: undoCount === 0, onClick: undo },
+      { label: 'Redo', accel: 'Ctrl+Y', disabled: redoCount === 0, onClick: redo },
       { label: 'Duplicate snippet', accel: 'Ctrl+D', disabled: !selectedSnippet, onClick: duplicateSnippet },
       { sep: true },
       { label: 'Add 2 snippets', onClick: () => addSnippets(null, 2) },
@@ -470,7 +537,8 @@ export default function App() {
     if (skipAutosave.current) { skipAutosave.current = false; return; } // restore, not an edit
     if (!draft || !selectedSnippet) return;
     const s = selectedSnippet.snippet;
-    if (draft.abbreviation === s.abbreviation && draft.expansion === s.expansion && draft.label === s.label) return;
+    if (draft.abbreviation === s.abbreviation && draft.expansion === s.expansion && draft.label === s.label
+        && (draft.format || 'plain') === (s.format || 'plain') && (draft.html || '') === (s.html || '')) return;
     setSaveState('saving');
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => writeDraft(draft), 450);
@@ -480,8 +548,8 @@ export default function App() {
   // opening splash: logo fades in centered, then the overlay fades away.
   useEffect(() => {
     if (!intro) return;
-    const t1 = setTimeout(() => setIntroLeaving(true), 1150);
-    const t2 = setTimeout(() => setIntro(false), 1650);
+    const t1 = setTimeout(() => setIntroLeaving(true), 650);
+    const t2 = setTimeout(() => setIntro(false), 950);
     return () => { clearTimeout(t1); clearTimeout(t2); };
   }, []);
 
@@ -502,9 +570,11 @@ export default function App() {
       if (mod && k === 'n' && e.shiftKey) { e.preventDefault(); addGroup(); return; }
       if (mod && k === 'd') { e.preventDefault(); duplicateSnippet(); return; }
       if (mod && k === ',') { e.preventDefault(); setShowPrefs(true); return; }
+      if (mod && k === 'f') { e.preventDefault(); if (searchRef.current) { searchRef.current.focus(); searchRef.current.select(); } return; }
       // Unified undo — works everywhere, including inside the text fields
       // (controlled inputs break the browser's own Ctrl+Z, so we handle it).
       if (mod && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+      if (mod && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); return; }
       // the rest must not interfere with normal text editing
       if (inField(e.target)) return;
       if (mod && k === 'c') {
@@ -521,108 +591,352 @@ export default function App() {
   });
 
   const totalSnippets = groups.reduce((n, g) => n + (g.snippets ? g.snippets.length : 0), 0);
+  const query = filter.trim();
+  const hasResults = !query || groups.some((g) => (g.snippets || []).some((s) => snippetMatches(s, query.toLowerCase())));
+
+  // "Parent / Child" path of the selected snippet's group, for the editor header.
+  const crumbs = (() => {
+    if (!selectedSnippet) return [];
+    const out = []; const seen = new Set();
+    let g = selectedSnippet.group;
+    while (g && !seen.has(g.id)) { seen.add(g.id); out.unshift(g.name); g = groups.find((x) => x.id === g.parentId); }
+    return out;
+  })();
+  const snippetTitle = liveDraft ? (liveDraft.label || liveDraft.abbreviation || 'Untitled snippet') : '';
+
+  // Trigger clashes across the whole library (duplicates + triggers that fire
+  // before a longer one can be finished).
+  const conflicts = React.useMemo(() => findConflicts(groups), [groups]);
+  const draftConflicts = liveDraft ? conflictsFor(liveDraft, groups) : [];
+  const groupOff = (g) => { const seen = new Set(); while (g && !seen.has(g.id)) { if (g.enabled === false) return true; seen.add(g.id); g = groups.find((x) => x.id === g.parentId); } return false; };
+
+  // Every group as an indented option list (for "move to group").
+  const groupOptions = (() => {
+    const out = []; const ids = new Set(groups.map((g) => g.id));
+    const walk = (pid, depth) => groups.filter((g) => ((g.parentId && ids.has(g.parentId)) ? g.parentId : null) === pid)
+      .forEach((g) => { out.push({ id: g.id, label: '\u00a0\u00a0\u00a0'.repeat(depth) + g.name }); walk(g.id, depth + 1); });
+    walk(null, 0);
+    return out;
+  })();
+
+  function setFormat(fmt) {
+    if (!liveDraft || (liveDraft.format || 'plain') === fmt) return;
+    recordDiscrete();
+    if (fmt === 'rich') {
+      setDraft({ ...liveDraft, format: 'rich', html: textToHtml(liveDraft.expansion || '') });
+    } else {
+      const hadImg = /<img/i.test(liveDraft.html || '');
+      setDraft({ ...liveDraft, format: 'plain', html: '', expansion: htmlToText(liveDraft.html || '').replace(/\[image\]/g, '').trim() });
+      showToast(hadImg ? 'Switched to plain text — formatting and images removed (Ctrl+Z to undo)' : 'Switched to plain text');
+    }
+  }
+
+  // A picture pasted into a plain-text snippet: switch it to rich text and put
+  // the picture where the cursor was, keeping the existing text around it.
+  async function pasteImagesIntoPlain(files) {
+    let urls = [];
+    if (files.length) {
+      for (const f of files) {
+        if (f.size > 8 * 1024 * 1024) { showToast('That image is over 8 MB. Use a smaller one.'); return; }
+        urls.push(await readFileAsDataUrl(f));
+      }
+    } else {
+      const u = window.api.readClipboardImage ? await window.api.readClipboardImage() : null;
+      if (u) urls = [u];
+    }
+    if (!urls.length) { showToast('There’s nothing on the clipboard to paste.'); return; }
+    recordDiscrete();
+    const cur = liveDraft.expansion || '';
+    const c = caretRef.current || { start: cur.length, end: cur.length };
+    const html = textToHtml(cur.slice(0, c.start)) + urls.map((u) => `<img src="${u}" alt="image">`).join('') + textToHtml(cur.slice(c.end));
+    setDraft({ ...liveDraft, format: 'rich', html, expansion: htmlToText(html) });
+    showToast('Switched to Rich text so the picture fits in');
+  }
+
+  function onRichChange(html) {
+    if (skipNextRecord.current) skipNextRecord.current = false; else recordEdit('html', html);
+    setDraft({ ...liveDraft, html, expansion: htmlToText(html) });
+  }
+
+  const showPreview = settings.showPreview !== false;
+  const previewKey = liveDraft ? [liveDraft.id, liveDraft.format, liveDraft.expansion, liveDraft.html].join('\u0001') : '';
+  useEffect(() => {
+    if (!liveDraft || !showPreview || !window.api.previewSnippet) { setPreview(null); return; }
+    const d = liveDraft;
+    const t = setTimeout(async () => {
+      try { setPreview(await window.api.previewSnippet({ id: d.id, abbreviation: d.abbreviation, format: d.format, expansion: d.expansion, html: d.html })); }
+      catch { setPreview(null); }
+    }, 160);
+    return () => clearTimeout(t);
+  }, [previewKey, showPreview, groups]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const allSnippets = [];
+  for (const g of groups) for (const s of (g.snippets || [])) if (s.abbreviation) allSnippets.push({ ...s, groupName: g.name });
+
+  // Up / Down arrows walk through the snippet rows (and open each one).
+  function onListKeyDown(e) {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    if (!e.target.classList || !e.target.classList.contains('row')) return;
+    const rows = Array.from(e.currentTarget.querySelectorAll('.row'));
+    const next = rows[rows.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1)];
+    if (next) { e.preventDefault(); next.focus(); next.click(); }
+  }
+
+  function copySelected() {
+    if (!selectedSnippet) return;
+    window.api.copyText((liveDraft && liveDraft.expansion) || selectedSnippet.snippet.expansion);
+    showToast('Copied to clipboard');
+  }
 
   return (
-    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}`}>
+    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}`}
+         onClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}
+         onAuxClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}>
       {intro && (
-        <div className={`intro-splash${introLeaving ? ' leaving' : ''}`}>
+        <div className={`intro-splash${introLeaving ? ' leaving' : ''}`} aria-hidden="true">
           <div className="intro-mark">
-            <span className="intro-logo">»</span>
+            <LogoMark size={64} />
             <span className="intro-name">Snippy</span>
           </div>
         </div>
       )}
-      <MenuBar menus={menus} />
 
-      <header className="topbar">
+      <header className="appbar">
         <div className="brand">
-          <span className="logo">»</span>
+          <LogoMark size={22} />
           <span className="brand-name">Snippy</span>
         </div>
-        <div className="top-actions">
-          <button className="btn sm" onClick={() => setShowTest(true)}>Test your snippet</button>
-          <Toggle on={!!settings.enabled} label={settings.enabled ? 'Expansion on' : 'Expansion off'}
+        <MenuBar menus={menus} />
+        <div className="spacer" />
+        <button className="btn ghost sm" onClick={() => setShowTest(true)}>
+          <Icon name="play" size={13} /> Test snippets
+        </button>
+        <div className={`status-pill ${settings.enabled ? 'on' : 'off'}`}>
+          <Toggle on={!!settings.enabled} label={settings.enabled ? 'Expansion on' : 'Expansion paused'}
                   onChange={() => setSetting({ enabled: !settings.enabled })} />
         </div>
       </header>
 
       {!injectionSupported && (
-        <div className="banner warn">
-          Keystroke injection isn’t available on this platform ({platform}); capture and the manager still work.
+        <div className="banner warn" role="status">
+          <Icon name="alert" size={15} />
+          Keystroke injection isn’t available on this platform ({platform}). You can still manage snippets.
         </div>
       )}
 
       <div className="body">
-        <aside className="sidebar" style={{ width: sidebarW }}>
+        <aside className="sidebar" style={{ width: sidebarW }} aria-label="Snippet library">
           <div className="sidebar-head">
-            <input className="search" placeholder="Search…" value={filter} onChange={(e) => setFilter(e.target.value)} />
-            <button className="btn primary sm" title="New snippet" onClick={() => addSnippets(null, 1)}>+ Snippet</button>
+            <div className="search-wrap">
+              <Icon name="search" size={15} className="search-ic" />
+              <input ref={searchRef} className="search" placeholder="Search  (Ctrl+F)" aria-label="Search snippets"
+                     value={filter} spellCheck={false} onChange={(e) => setFilter(e.target.value)}
+                     onKeyDown={(e) => { if (e.key === 'Escape' && filter) { e.stopPropagation(); setFilter(''); } }} />
+              {filter && (
+                <button className="iconbtn search-clear" aria-label="Clear search" title="Clear search"
+                        onClick={() => { setFilter(''); searchRef.current && searchRef.current.focus(); }}>
+                  <Icon name="x" size={14} />
+                </button>
+              )}
+            </div>
+            <button className="btn primary sm" title="New snippet (Ctrl+N)" onClick={() => addSnippets(null, 1)}>
+              <Icon name="plus" size={14} stroke={2.25} /> New
+            </button>
           </div>
+
+          <div className="sidebar-section">
+            <span>Groups</span>
+            <button className="iconbtn" aria-label="New group" title="New group (Ctrl+Shift+N)" onClick={() => addGroup()}>
+              <Icon name="folderPlus" size={15} />
+            </button>
+          </div>
+
           <div
             className={`grouplist${draggingId ? ' dragging-active' : ''}`}
+            onKeyDown={onListKeyDown}
             onDragOver={(e) => { if (draggingId) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } }}
             onDrop={(e) => { if (!draggingId) return; e.preventDefault(); const id = e.dataTransfer.getData('text/plain') || draggingId; moveGroupTo(id, null, 'root'); setDraggingId(null); }}
           >
-            {groups.length === 0 && <div className="empty">No groups yet. File ▸ New Group.</div>}
+            {groups.length === 0 && (
+              <div className="empty">
+                <p>No groups yet.</p>
+                <button className="btn sm" onClick={() => addGroup()}><Icon name="folderPlus" size={14} /> Create a group</button>
+              </div>
+            )}
+            {query && !hasResults && <div className="empty">No snippets match “{query}”.</div>}
             {renderGroups(null, 0)}
             {draggingId && <div className="drop-root-hint">Drop here to move to the top level</div>}
           </div>
+
           <div className="sidebar-foot">
-            <button className="linkbtn" onClick={addGroup}>+ New group</button>
-            <span>{groups.length} group{groups.length === 1 ? '' : 's'} · {totalSnippets} snippet{totalSnippets === 1 ? '' : 's'}</span>
+            {groups.length} group{groups.length === 1 ? '' : 's'} · {totalSnippets} snippet{totalSnippets === 1 ? '' : 's'}
           </div>
         </aside>
 
-        <div className={`resizer${resizing ? ' active' : ''}`} onMouseDown={startResize} title="Drag to resize the list" />
+        <div className={`resizer${resizing ? ' active' : ''}`} onMouseDown={startResize}
+             role="separator" aria-orientation="vertical" aria-label="Resize snippet list" title="Drag to resize" />
 
         <main className="editor">
           {!liveDraft && (
             <div className="placeholder">
-              <p className="big">Pick a snippet, or create one.</p>
-              <p className="dim">Type an abbreviation anywhere and it expands. Disable a group to free its abbreviations for another group.</p>
+              <div className="placeholder-ic"><Icon name="file" size={26} /></div>
+              <h2>{totalSnippets ? 'Select a snippet to edit' : 'Create your first snippet'}</h2>
+              <p className="dim">Give a short abbreviation some longer text. Type the abbreviation in any app and Snippy replaces it.</p>
+              <div className="placeholder-actions">
+                <button className="btn primary" onClick={() => addSnippets(null, 1)}><Icon name="plus" size={14} stroke={2.25} /> New snippet</button>
+                <button className="btn" onClick={() => setShowTest(true)}><Icon name="play" size={13} /> Test snippets</button>
+              </div>
+              {selectedGroup && <p className="dim small">New snippets are added to <b>{selectedGroup.name}</b>.</p>}
+              <div className="placeholder-keys">
+                <span><span className="kbd">Ctrl N</span> New snippet</span>
+                <span><span className="kbd">Ctrl F</span> Search</span>
+                <span><span className="kbd">Ctrl ,</span> Preferences</span>
+              </div>
             </div>
           )}
           {liveDraft && (
             <div className="form">
-              <div className="editor-crumbs">{selectedSnippet.group.name}{selectedSnippet.group.enabled === false ? ' · (group disabled)' : ''}</div>
-              <div className="field">
-                <label>Abbreviation</label>
-                <input className="mono" value={liveDraft.abbreviation} placeholder=";sig"
-                       spellCheck={false}
-                       onChange={(e) => { recordEdit('abbreviation', e.target.value); setDraft({ ...liveDraft, abbreviation: e.target.value }); }} />
-              </div>
-              <div className="field">
-                <label>Label <span className="dim">(optional)</span></label>
-                <input value={liveDraft.label} placeholder="Signature" spellCheck={!!settings.spellcheck}
-                       onChange={(e) => { recordEdit('label', e.target.value); setDraft({ ...liveDraft, label: e.target.value }); }} />
-              </div>
-              <div className="field grow">
-                <label>Expansion</label>
-                <textarea ref={expansionRef} value={liveDraft.expansion} placeholder="The text that replaces the abbreviation…"
-                          spellCheck={!!settings.spellcheck}
-                          onChange={(e) => { recordEdit('expansion', e.target.value); caretRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd }; setDraft({ ...liveDraft, expansion: e.target.value }); }}
-                          onSelect={(e) => { caretRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd }; }} />
-                <div className="macro-chips">
-                  <span className="macro-chips-label">Insert macro:</span>
-                  {['{date}', '{date +3d}', '{time}', '{datetime}', '{clipboard}', '{uuid}', '{counter}', '{cursor}', '{field:Name}', '{area:Notes}'].map((tok) => (
-                    <button type="button" key={tok} className="macro-chip" title={`Insert ${tok} at the cursor`}
-                            onMouseDown={(e) => e.preventDefault()} onClick={() => insertMacro(tok)}>{tok}</button>
-                  ))}
+              <div className="editor-head">
+                <div className="editor-title">
+                  <div className="crumbs">
+                    <Icon name="folder" size={13} />
+                    <span>{crumbs.join('  /  ')}</span>
+                    {selectedSnippet.group.enabled === false && <span className="tag">Group off</span>}
+                  </div>
+                  <h1 title={snippetTitle}>{snippetTitle}</h1>
+                </div>
+                <span className={`save-state ${saveState}`} aria-live="polite">
+                  {saveState === 'saving' ? 'Saving…' : saveState === 'saved'
+                    ? <><Icon name="check" size={13} stroke={2.25} /> Saved</> : 'Saved automatically'}
+                </span>
+                <div className="editor-tools">
+                  <button className="btn ghost sm" onClick={copySelected} title="Copy expansion (Ctrl+C)"><Icon name="copy" size={14} /> Copy</button>
+                  <button className="btn ghost sm" onClick={duplicateSnippet} title="Duplicate (Ctrl+D)"><Icon name="duplicate" size={14} /> Duplicate</button>
+                  <button className="btn ghost sm danger" onClick={deleteSnippet} title="Delete (Del)"><Icon name="trash" size={14} /> Delete</button>
                 </div>
               </div>
-              <div className="form-actions">
-                <button className="btn danger" onClick={deleteSnippet}>Delete <span className="kbd">Del</span></button>
-                <div className="spacer" />
-                <span className="save-state">
-                  {saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? 'Saved ✓' : 'Changes save automatically'}
-                </span>
+
+              <div className="field-row">
+                <div className="field abbr-field">
+                  <label htmlFor="f-abbr">Abbreviation</label>
+                  <input id="f-abbr" className={`mono${draftConflicts.length ? ' warn' : ''}`} value={liveDraft.abbreviation} placeholder=";sig"
+                         spellCheck={false} aria-invalid={draftConflicts.length ? 'true' : undefined} aria-describedby={draftConflicts.length ? 'abbr-conflict' : undefined}
+                         onChange={(e) => { recordEdit('abbreviation', e.target.value); setDraft({ ...liveDraft, abbreviation: e.target.value }); }} />
+                </div>
+                <div className="field">
+                  <label htmlFor="f-label">Label <span className="opt">optional</span></label>
+                  <input id="f-label" value={liveDraft.label} placeholder="e.g. Email signature" spellCheck={!!settings.spellcheck}
+                         onChange={(e) => { recordEdit('label', e.target.value); setDraft({ ...liveDraft, label: e.target.value }); }} />
+                </div>
+                <div className="field group-field">
+                  <label htmlFor="f-group">Group</label>
+                  <select id="f-group" value={selectedSnippet.group.id} onChange={(e) => moveSnippet(liveDraft.id, e.target.value)}>
+                    {groupOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                  </select>
+                </div>
               </div>
+
+              {draftConflicts.length > 0 && (
+                <div className="conflict" id="abbr-conflict" role="alert">
+                  <Icon name="alert" size={15} />
+                  <div className="conflict-list">
+                    {draftConflicts.slice(0, 4).map((c) => (
+                      <div key={c.other.id + c.kind}>
+                        {c.kind === 'same' && <>Same trigger as </>}
+                        {c.kind === 'blockedBy' && <><code>{c.other.abbreviation}</code> fires before you can finish typing this one — </>}
+                        {c.kind === 'blocks' && <>This fires before you can finish typing <code>{c.other.abbreviation}</code> — </>}
+                        <button type="button" className="linkbtn" onClick={() => selectSnippet(c.group.id, c.other)}>
+                          {c.other.label || c.other.abbreviation}
+                        </button>
+                        <span className="dim"> in {c.group.name}{groupOff(c.group) ? ' (group off)' : ''}</span>
+                        {c.kind === 'same' && <span className="dim">. The one higher in the list wins.</span>}
+                      </div>
+                    ))}
+                    {draftConflicts.length > 4 && <div className="dim">and {draftConflicts.length - 4} more</div>}
+                  </div>
+                </div>
+              )}
+
+              <div className="field grow">
+                <div className="field-head">
+                  <label htmlFor="f-exp">Expansion</label>
+                  <div className="seg sm" role="radiogroup" aria-label="Text format">
+                    <button type="button" role="radio" aria-checked={liveDraft.format !== 'rich'} className={liveDraft.format !== 'rich' ? 'on' : ''} onClick={() => setFormat('plain')}>Plain text</button>
+                    <button type="button" role="radio" aria-checked={liveDraft.format === 'rich'} className={liveDraft.format === 'rich' ? 'on' : ''} onClick={() => setFormat('rich')}>Rich text</button>
+                  </div>
+                </div>
+                <div className={`editor-box${liveDraft.format === 'rich' ? ' rich' : ''}`}>
+                  <div className="macro-bar" role="toolbar" aria-label="Insert macro">
+                    <span className="macro-bar-label">Insert</span>
+                    {['{date}', '{time}', '{clipboard}', '{cursor}', '{field:Name}', '{area:Notes}'].map((tok) => (
+                      <button type="button" key={tok} className="macro-chip" title={`Insert ${tok} at the cursor`}
+                              onMouseDown={(e) => e.preventDefault()} onClick={() => insertMacro(tok)}>{tok}</button>
+                    ))}
+                    <button type="button" className="macro-chip" title="Insert another snippet"
+                            onMouseDown={(e) => e.preventDefault()} onClick={() => { setMacroFocus('reuse'); setShowMacros(true); }}>{'{snippet:…}'}</button>
+                    <span className="spacer" />
+                    <button type="button" className="linkbtn" onClick={() => { setMacroFocus(null); setShowMacros(true); }}>All macros</button>
+                  </div>
+                  {liveDraft.format === 'rich' ? (
+                    <RichEditor key={liveDraft.id} ref={richRef} value={liveDraft.html || ''} onChange={onRichChange}
+                                spellCheck={!!settings.spellcheck} onError={showToast}
+                                placeholder="Formatted text, links, images and GIFs…" />
+                  ) : (
+                  <textarea id="f-exp" ref={expansionRef} value={liveDraft.expansion} placeholder="The text that replaces the abbreviation…"
+                            spellCheck={!!settings.spellcheck}
+                            onChange={(e) => { recordEdit('expansion', e.target.value); caretRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd }; setDraft({ ...liveDraft, expansion: e.target.value }); }}
+                            onSelect={(e) => { caretRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd }; }}
+                            onPaste={(e) => {
+                              const files = imageFilesFrom(e.clipboardData);
+                              const hasText = !!e.clipboardData.getData('text/plain');
+                              if (!files.length && hasText) return; // ordinary text paste
+                              e.preventDefault();
+                              caretRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+                              pasteImagesIntoPlain(files);
+                            }}
+                            onDrop={(e) => {
+                              const files = imageFilesFrom(e.dataTransfer);
+                              if (!files.length) return;
+                              e.preventDefault();
+                              pasteImagesIntoPlain(files);
+                            }} />
+                  )}
+                </div>
+                <div className="editor-foot">
+                  <span>{(liveDraft.expansion || '').length.toLocaleString()} characters</span>
+                  {liveDraft.format === 'rich' && <span>Rich text is pasted with formatting. GIFs stay animated only in apps that support them.</span>}
+                  <span className="spacer" />
+                  <button type="button" className="linkbtn" onClick={() => setSetting({ showPreview: !showPreview })}>
+                    {showPreview ? 'Hide preview' : 'Show preview'}
+                  </button>
+                </div>
+              </div>
+
+              {showPreview && (
+                <section className="preview" aria-label="Preview">
+                  <div className="preview-head">
+                    <Icon name="eye" size={14} /> Preview
+                    <span className="dim">· what you’ll get when it expands{/\{(field|area):/i.test(liveDraft.format === 'rich' ? liveDraft.html || '' : liveDraft.expansion || '') ? ' (fill-ins show their default)' : ''}</span>
+                  </div>
+                  <div className="preview-body">
+                    {!preview ? <span className="dim">…</span>
+                      : preview.error ? <span className="dim">Preview unavailable.</span>
+                      : preview.rich ? <div className="preview-rich" dangerouslySetInnerHTML={{ __html: preview.html }} />
+                      : !preview.text ? <span className="dim">Nothing yet — type the expansion above.</span>
+                      : preview.cursorAt >= 0
+                        ? <div className="preview-text">{preview.text.slice(0, preview.cursorAt)}<span className="pv-caret" title="{cursor} lands here" />{preview.text.slice(preview.cursorAt)}</div>
+                        : <div className="preview-text">{preview.text}</div>}
+                  </div>
+                </section>
+              )}
             </div>
           )}
         </main>
       </div>
 
-      {toast && <div className="toast">{toast}</div>}
+      <div className="toast-region" role="status" aria-live="polite">
+        {toast && <div className="toast">{toast}</div>}
+      </div>
 
       {showPrefs && (
         <Preferences settings={settings} platform={platform} version={version} onChange={setSetting} onClose={() => setShowPrefs(false)} />
@@ -631,19 +945,23 @@ export default function App() {
       {showShortcuts && <Shortcuts onClose={() => setShowShortcuts(false)} />}
       {showTest && <TestPage hit={testHit} enabled={!!settings.enabled} onClose={() => setShowTest(false)} />}
       {showStats && <Stats stats={data.stats || {}} groups={groups} onClose={() => setShowStats(false)} />}
-      {showMacros && <Macros onClose={() => setShowMacros(false)} />}
+      {showMacros && (
+        <Macros onClose={() => setShowMacros(false)} focus={macroFocus}
+                snippets={allSnippets.filter((x) => !liveDraft || x.id !== liveDraft.id)}
+                target={liveDraft ? snippetTitle : null}
+                onInsert={liveDraft ? (tok) => { insertMacro(tok); setShowMacros(false); } : null} />
+      )}
       {confirmGid && (() => {
         const g = groups.find((x) => x.id === confirmGid);
-        const subCount = groups.filter((x) => x.parentId === confirmGid).length;
+        const subCount = groupDescendants(confirmGid).size - 1;
         return (
-          <Modal title="Delete group?" onClose={() => setConfirmGid(null)}>
-            <p>Are you sure you want to delete <strong>{g ? g.name : 'this group'}</strong>
+          <Modal title="Delete group?" size="sm" onClose={() => setConfirmGid(null)}>
+            <p>Delete <strong>{g ? g.name : 'this group'}</strong>
                {subCount ? ` and its ${subCount} subfolder${subCount === 1 ? '' : 's'}` : ''}?</p>
-            <p className="dim small">Its snippets{subCount ? ' and everything nested inside' : ''} will be removed too. You can undo with Ctrl+Z.</p>
-            <div className="form-actions">
+            <p className="dim small">Its snippets{subCount ? ' and everything nested inside' : ''} are removed too. You can undo with Ctrl+Z.</p>
+            <div className="modal-actions">
               <button className="btn" onClick={() => setConfirmGid(null)}>Cancel</button>
-              <div className="spacer" />
-              <button className="btn danger" onClick={() => { const id = confirmGid; setConfirmGid(null); doDeleteGroup(id); }}>Delete group</button>
+              <button className="btn danger-solid" onClick={() => { const id = confirmGid; setConfirmGid(null); doDeleteGroup(id); }}>Delete group</button>
             </div>
           </Modal>
         );
@@ -652,7 +970,7 @@ export default function App() {
   );
 }
 
-function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, draggingId, setDraggingId, onMoveGroupTo, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
+function GroupBlock({ group, depth = 0, children, sortBy, filter, isCurrent, selectedId, draggingId, setDraggingId, onMoveGroupTo, draggingSnip, setDraggingSnip, onMoveSnippet, conflicts, onAddSubfolder, onSelect, onRename, onToggle, onDelete, onAdd, onPickGroup }) {
   const [collapsed, setCollapsed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(group.name);
@@ -668,6 +986,7 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, dr
     (s.expansion || '').toLowerCase().includes(q));
 
   const hasChildren = React.Children.count(children) > 0;
+  const open = !collapsed || !!q; // searching always shows the hits
 
   // --- drag & drop reordering -------------------------------------------------
   function dropZone(e) {
@@ -686,6 +1005,13 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, dr
   }
   function onDragEnd() { setDraggingId && setDraggingId(null); setDropPos(null); }
   function onDragOver(e) {
+    if (draggingSnip) { // a snippet is being dragged: the whole group is one drop target
+      e.stopPropagation();
+      if (draggingSnip.gid === group.id) { setDropPos(null); return; } // already here
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+      setDropPos('inside');
+      return;
+    }
     if (!draggingId || draggingId === group.id) return; // nothing dragging, or it's me
     e.preventDefault(); e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
@@ -697,6 +1023,13 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, dr
     setDropPos(null);
   }
   function onDrop(e) {
+    if (draggingSnip) {
+      e.preventDefault(); e.stopPropagation();
+      setDropPos(null);
+      const s = draggingSnip; setDraggingSnip(null);
+      if (s.gid !== group.id) onMoveSnippet(s.id, group.id);
+      return;
+    }
     if (!draggingId) return;
     e.preventDefault(); e.stopPropagation();
     const id = e.dataTransfer.getData('text/plain') || draggingId;
@@ -711,37 +1044,53 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, dr
 
   return (
     <div className={cls} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
-      <div className="group-head" ref={headRef} onClick={onPickGroup}
+      <div className={`group-head${isCurrent ? ' current' : ''}`} ref={headRef} onClick={onPickGroup}
            draggable={!editing} onDragStart={onDragStart} onDragEnd={onDragEnd}
-           title="Drag to reorder or drop into another group">
-        <button className="caret" onClick={(e) => { e.stopPropagation(); setCollapsed(!collapsed); }}>{collapsed ? '▸' : '▾'}</button>
+           title="Drag to reorder, or drop onto another group to nest it">
+        <button className="caret" aria-expanded={open} aria-label={open ? `Collapse ${group.name}` : `Expand ${group.name}`}
+                onClick={(e) => { e.stopPropagation(); setCollapsed(!collapsed); }}>
+          <Icon name={open ? 'chevronDown' : 'chevronRight'} size={15} stroke={2.4} />
+        </button>
+        <Icon name="folder" size={16} stroke={2.1} className="group-ic" />
         {editing ? (
-          <input className="group-name-input" autoFocus value={name}
+          <input className="group-name-input" autoFocus value={name} aria-label="Group name"
                  onChange={(e) => setName(e.target.value)}
                  onBlur={() => { setEditing(false); if (name.trim()) onRename(name.trim()); else setName(group.name); }}
-                 onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { setName(group.name); setEditing(false); } }}
+                 onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { e.stopPropagation(); setName(group.name); setEditing(false); } }}
                  onClick={(e) => e.stopPropagation()} />
         ) : (
           <span className="group-name" onDoubleClick={(e) => { e.stopPropagation(); setEditing(true); }} title="Double-click to rename">
-            {depth > 0 && <span className="group-folder-ic" aria-hidden="true">📁 </span>}{group.name}
+            {group.name}
           </span>
         )}
-        <span className="group-count">{(group.snippets || []).length}</span>
+        <span className="group-count" aria-label={`${(group.snippets || []).length} snippets`}>{(group.snippets || []).length}</span>
         <span className="group-tools">
-          <button className="iconbtn" title="Add subfolder" onClick={(e) => { e.stopPropagation(); onAddSubfolder(); }}>📁</button>
-          <button className="iconbtn" title="Add snippet" onClick={(e) => { e.stopPropagation(); onAdd(); }}>＋</button>
-          <button className="iconbtn danger" title="Delete group" onClick={(e) => { e.stopPropagation(); onDelete(); }}>🗑</button>
+          <button className="iconbtn" aria-label={`Add snippet to ${group.name}`} title="Add snippet" onClick={(e) => { e.stopPropagation(); onAdd(); }}><Icon name="plus" size={16} stroke={2.4} /></button>
+          <button className="iconbtn" aria-label={`Add subfolder to ${group.name}`} title="Add subfolder" onClick={(e) => { e.stopPropagation(); onAddSubfolder(); }}><Icon name="folderPlus" size={16} stroke={2.2} /></button>
+          <button className="iconbtn danger" aria-label={`Delete ${group.name}`} title="Delete group" onClick={(e) => { e.stopPropagation(); onDelete(); }}><Icon name="trash" size={16} stroke={2.2} /></button>
         </span>
-        <Toggle small on={group.enabled !== false} onChange={() => { onToggle(); }} stop />
+        <Toggle small on={group.enabled !== false} ariaLabel={`${group.name} enabled`} onChange={() => { onToggle(); }} stop />
       </div>
-      {!collapsed && (
+      {open && (
         <>
           <ul className="list">
-            {snippets.length === 0 && <li className="empty small">No snippets</li>}
+            {!q && snippets.length === 0 && !hasChildren && (
+              <li className="empty small">No snippets yet · <button className="linkbtn" onClick={onAdd}>Add one</button></li>
+            )}
             {snippets.map((s) => (
-              <li key={s.id} className={`row ${s.id === selectedId ? 'active' : ''}`} onClick={() => onSelect(s)}>
-                <code className="abbr">{s.abbreviation || '—'}</code>
-                <span className="label">{s.label || (s.expansion || '').slice(0, 40) || 'untitled'}</span>
+              <li key={s.id}>
+                <button type="button" className={`row ${s.id === selectedId ? 'active' : ''}${draggingSnip && draggingSnip.id === s.id ? ' dragging' : ''}`}
+                        aria-current={s.id === selectedId ? 'true' : undefined} onClick={() => onSelect(s)}
+                        draggable title="Drag onto another group to move it"
+                        onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.setData('text/plain', 'snippet:' + s.id); e.dataTransfer.effectAllowed = 'move'; setDraggingSnip({ id: s.id, gid: group.id }); }}
+                        onDragEnd={() => setDraggingSnip(null)}>
+                  <code className="abbr">{s.abbreviation || '—'}</code>
+                  <span className="label">{s.label || (s.expansion || '').slice(0, 40) || 'Untitled'}</span>
+                  {s.format === 'rich' && <span className="row-badge" title="Rich text">Aa</span>}
+                  {conflicts && conflicts.has(s.id) && conflicts.get(s.id).some((c) => c.kind !== 'blocks') && (
+                    <span className="row-warn" title="Trigger conflict — open to see details" aria-label="Trigger conflict"><Icon name="alert" size={14} stroke={2.1} /></span>
+                  )}
+                </button>
               </li>
             ))}
           </ul>
@@ -752,10 +1101,11 @@ function GroupBlock({ group, depth = 0, children, sortBy, filter, selectedId, dr
   );
 }
 
+
 function updateMessage(u) {
   switch (u && u.status) {
     case 'checking': return 'Checking GitHub for a newer version…';
-    case 'none': return 'You’re on the latest version. 🎉';
+    case 'none': return 'You’re on the latest version.';
     case 'downloading': return `Downloading update${u.version ? ' v' + u.version : ''}… ${u.percent != null ? u.percent + '%' : ''}`;
     case 'downloaded': return `Update v${u.version} downloaded — restart to install it.`;
     case 'dev': return 'Updates only work in the installed app (not while running from source).';
@@ -764,7 +1114,23 @@ function updateMessage(u) {
   }
 }
 
+function PrefRow({ title, hint, children, as = 'div' }) {
+  const Tag = as;
+  return (
+    <Tag className="pref-row">
+      <span className="pref-text">
+        <span className="pref-title">{title}</span>
+        {hint && <span className="pref-hint">{hint}</span>}
+      </span>
+      <span className="pref-control">{children}</span>
+    </Tag>
+  );
+}
+
+const PREF_TABS = ['General', 'Expansion', 'Hotkeys', 'Apps', 'Updates', 'Data'];
+
 function Preferences({ settings, platform, version, onChange, onClose }) {
+  const [tab, setTab] = useState('General');
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
   const [loadingApps, setLoadingApps] = useState(false);
@@ -793,147 +1159,179 @@ function Preferences({ settings, platform, version, onChange, onClose }) {
   const removeApp = (name) => onChange({ appList: appList.filter((a) => a !== name) });
   const available = apps.filter((a) => !appList.some((x) => x.toLowerCase() === a.toLowerCase()));
 
+  function onTabKey(e) {
+    const i = PREF_TABS.indexOf(tab);
+    let n = null;
+    if (e.key === 'ArrowDown') n = PREF_TABS[(i + 1) % PREF_TABS.length];
+    if (e.key === 'ArrowUp') n = PREF_TABS[(i - 1 + PREF_TABS.length) % PREF_TABS.length];
+    if (!n) return;
+    e.preventDefault(); setTab(n);
+    const el = e.currentTarget.querySelector(`[data-tab="${n}"]`); if (el) el.focus();
+  }
+
   return (
-    <Modal title="Preferences" onClose={onClose} wide>
-      <section className="pref-sec">
-        <h3>Appearance</h3>
-        <div className="seg">
-          <button className={settings.theme !== 'light' ? 'on' : ''} onClick={() => onChange({ theme: 'dark' })}>Dark</button>
-          <button className={settings.theme === 'light' ? 'on' : ''} onClick={() => onChange({ theme: 'light' })}>Light</button>
-        </div>
-      </section>
+    <Modal title="Preferences" onClose={onClose} size="prefs" bodyClass="prefs-body">
+      <div className="prefs-nav" role="tablist" aria-orientation="vertical" onKeyDown={onTabKey}>
+        {PREF_TABS.map((t) => (
+          <button key={t} type="button" role="tab" data-tab={t} aria-selected={tab === t} tabIndex={tab === t ? 0 : -1}
+                  className={`prefs-tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>{t}</button>
+        ))}
+      </div>
 
-      <section className="pref-sec">
-        <h3>Expansion</h3>
-        <label className="pref-row">
-          <span>Method</span>
-          <select value={settings.method} onChange={(e) => onChange({ method: e.target.value })}>
-            <option value="type">Type keystrokes</option>
-            <option value="paste">Clipboard paste</option>
-          </select>
-        </label>
-        <label className="pref-row">
-          <span>Play a sound after expanding <small className="dim">(off by default)</small></span>
-          <Toggle small on={!!settings.playSound} onChange={() => onChange({ playSound: !settings.playSound })} />
-        </label>
-        <label className="pref-row">
-          <span>Smart case <small className="dim">(type <code>;Sig</code>→Capitalized, <code>;SIG</code>→UPPERCASE)</small></span>
-          <Toggle small on={settings.smartCase !== false} onChange={() => onChange({ smartCase: settings.smartCase === false })} />
-        </label>
-      </section>
+      <div className="prefs-panel" role="tabpanel" aria-label={tab}>
+        {tab === 'General' && (
+          <>
+            <section className="pref-sec">
+              <h3>Appearance</h3>
+              <PrefRow title="Theme">
+                <div className="seg" role="radiogroup" aria-label="Theme">
+                  <button role="radio" aria-checked={settings.theme !== 'light'} className={settings.theme !== 'light' ? 'on' : ''} onClick={() => onChange({ theme: 'dark' })}>Dark</button>
+                  <button role="radio" aria-checked={settings.theme === 'light'} className={settings.theme === 'light' ? 'on' : ''} onClick={() => onChange({ theme: 'light' })}>Light</button>
+                </div>
+              </PrefRow>
+            </section>
+            <section className="pref-sec">
+              <h3>Startup</h3>
+              <PrefRow as="label" title="Launch Snippy at login">
+                <Toggle small on={!!settings.launchAtLogin} onChange={() => onChange({ launchAtLogin: !settings.launchAtLogin })} />
+              </PrefRow>
+              <PrefRow as="label" title="Start hidden in the tray" hint="Applies when Snippy launches at login.">
+                <Toggle small on={!!settings.startHidden} onChange={() => onChange({ startHidden: !settings.startHidden })} />
+              </PrefRow>
+            </section>
+            <section className="pref-sec">
+              <h3>Editor</h3>
+              <PrefRow as="label" title="Check spelling" hint="English dictionary. Right-click an underlined word for suggestions.">
+                <Toggle small on={!!settings.spellcheck} onChange={() => onChange({ spellcheck: !settings.spellcheck })} />
+              </PrefRow>
+            </section>
+          </>
+        )}
 
-      <section className="pref-sec">
-        <h3>Hotkeys</h3>
-        <p className="dim small">Global shortcuts — work anywhere, even when Snippy is in the background.</p>
-        <label className="pref-row"><span>Enable Snippy</span>
-          <HotkeyInput value={settings.hotkeyEnable} onChange={(v) => onChange({ hotkeyEnable: v })} /></label>
-        <label className="pref-row"><span>Disable Snippy</span>
-          <HotkeyInput value={settings.hotkeyDisable} onChange={(v) => onChange({ hotkeyDisable: v })} /></label>
-        <label className="pref-row"><span>Toggle on/off</span>
-          <HotkeyInput value={settings.hotkeyToggle} onChange={(v) => onChange({ hotkeyToggle: v })} /></label>
-        <label className="pref-row"><span>Quick search popup <small className="dim">(search &amp; insert anywhere)</small></span>
-          <HotkeyInput value={settings.hotkeySearch} onChange={(v) => onChange({ hotkeySearch: v })} /></label>
-      </section>
-
-      <section className="pref-sec">
-        <h3>Apps</h3>
-        <p className="dim small">Choose where Snippy expands. “Only these” limits expansion to the listed apps; “Except these” disables it in them.</p>
-        <div className="seg">
-          <button className={scope === 'all' ? 'on' : ''} onClick={() => onChange({ appScope: 'all' })}>All apps</button>
-          <button className={scope === 'only' ? 'on' : ''} onClick={() => onChange({ appScope: 'only' })}>Only these</button>
-          <button className={scope === 'except' ? 'on' : ''} onClick={() => onChange({ appScope: 'except' })}>Except these</button>
-        </div>
-        {scope !== 'all' && (
-          <div className="apps">
-            <div className="apps-add">
-              <select value={pick} onChange={(e) => setPick(e.target.value)}>
-                <option value="">{loadingApps ? 'Scanning running apps…' : (available.length ? 'Pick a running app…' : 'No other apps detected')}</option>
-                {available.map((a) => <option key={a} value={a}>{a}</option>)}
+        {tab === 'Expansion' && (
+          <section className="pref-sec">
+            <h3>Expansion</h3>
+            <PrefRow title="Insert method" hint="Clipboard paste is faster for long snippets.">
+              <select value={settings.method} aria-label="Insert method" onChange={(e) => onChange({ method: e.target.value })}>
+                <option value="type">Type keystrokes</option>
+                <option value="paste">Clipboard paste</option>
               </select>
-              <button className="btn sm" disabled={!pick} onClick={() => addApp(pick)}>Add</button>
-              <button className="btn sm" onClick={scan} title="Rescan running apps">↻</button>
-            </div>
-            <div className="apps-manual">
-              <input placeholder="…or type an .exe name" value={pick}
-                     onChange={(e) => setPick(e.target.value)}
-                     onKeyDown={(e) => { if (e.key === 'Enter') addApp(pick); }} />
-            </div>
-            {!appsSupported && <p className="dim small">App detection isn’t available on this platform yet — type the executable name manually.</p>}
-            <div className="chips">
-              {appList.length === 0 && <span className="dim small">No apps added yet.</span>}
-              {appList.map((a) => (
-                <span className="chip" key={a}>{a}<button onClick={() => removeApp(a)} title="Remove">✕</button></span>
-              ))}
-            </div>
-          </div>
+            </PrefRow>
+            <PrefRow as="label" title="Smart case" hint={<>Type <code>;Sig</code> for Capitalized, <code>;SIG</code> for UPPERCASE.</>}>
+              <Toggle small on={settings.smartCase !== false} onChange={() => onChange({ smartCase: settings.smartCase === false })} />
+            </PrefRow>
+            <PrefRow as="label" title="Play a sound after expanding">
+              <Toggle small on={!!settings.playSound} onChange={() => onChange({ playSound: !settings.playSound })} />
+            </PrefRow>
+          </section>
         )}
-      </section>
 
-      <section className="pref-sec">
-        <h3>Spelling</h3>
-        <label className="pref-row">
-          <span>Check spelling in the editor <small className="dim">(English)</small></span>
-          <Toggle small on={!!settings.spellcheck} onChange={() => onChange({ spellcheck: !settings.spellcheck })} />
-        </label>
-        <p className="dim small">Uses the built-in English dictionary (right-click a red-underlined word for suggestions).</p>
-      </section>
-
-      <section className="pref-sec">
-        <h3>Startup</h3>
-        <label className="pref-row">
-          <span>Launch Snippy at login</span>
-          <Toggle small on={!!settings.launchAtLogin} onChange={() => onChange({ launchAtLogin: !settings.launchAtLogin })} />
-        </label>
-        <label className="pref-row">
-          <span>Start hidden in the tray <small className="dim">(when launched at login)</small></span>
-          <Toggle small on={!!settings.startHidden} onChange={() => onChange({ startHidden: !settings.startHidden })} />
-        </label>
-      </section>
-
-      <section className="pref-sec">
-        <h3>Updates</h3>
-        <div className="pref-row">
-          <span>Current version <small className="dim">v{version || '—'}</small></span>
-          <button className="btn sm" onClick={checkUpdates} disabled={updBusy}>
-            {upd.status === 'checking' ? 'Checking…' : 'Check for updates'}
-          </button>
-        </div>
-        <p className="dim small">{updateMessage(upd)}</p>
-        {upd.status === 'downloaded' && (
-          <button className="btn primary" onClick={() => window.api.installUpdate()}>Restart &amp; install v{upd.version}</button>
+        {tab === 'Hotkeys' && (
+          <section className="pref-sec">
+            <h3>Global hotkeys</h3>
+            <p className="pref-intro">These work in any app, even while Snippy is in the background.</p>
+            <PrefRow title="Quick search" hint="Search your library and insert a snippet anywhere.">
+              <HotkeyInput value={settings.hotkeySearch} onChange={(v) => onChange({ hotkeySearch: v })} />
+            </PrefRow>
+            <PrefRow title="Toggle expansion on / off">
+              <HotkeyInput value={settings.hotkeyToggle} onChange={(v) => onChange({ hotkeyToggle: v })} />
+            </PrefRow>
+            <PrefRow title="Turn expansion on">
+              <HotkeyInput value={settings.hotkeyEnable} onChange={(v) => onChange({ hotkeyEnable: v })} />
+            </PrefRow>
+            <PrefRow title="Turn expansion off">
+              <HotkeyInput value={settings.hotkeyDisable} onChange={(v) => onChange({ hotkeyDisable: v })} />
+            </PrefRow>
+          </section>
         )}
-        <label className="pref-row">
-          <span>Check for updates automatically on launch</span>
-          <Toggle small on={settings.autoUpdate !== false} onChange={() => onChange({ autoUpdate: settings.autoUpdate === false })} />
-        </label>
-      </section>
 
-      <section className="pref-sec">
-        <h3>My Snippets</h3>
-        <button className="btn folder-btn" onClick={() => window.api.revealData()}>
-          <span className="folder-ic" aria-hidden="true">📁</span> Open snippets folder
-        </button>
-        <p className="dim small">Opens the folder where your snippets are stored. A shareable copy of everything is written automatically to <code>My Snippets.snippy</code> each time you add or edit a snippet — share that file, or copy it to another computer and import it (File ▸ Import). Automatic backups are kept in the <code>backups</code> subfolder.</p>
-      </section>
+        {tab === 'Apps' && (
+          <section className="pref-sec">
+            <h3>Where Snippy expands</h3>
+            <p className="pref-intro">“Only these” limits expansion to the listed apps. “All except” turns it off in them.</p>
+            <div className="seg" role="radiogroup" aria-label="App scope">
+              <button role="radio" aria-checked={scope === 'all'} className={scope === 'all' ? 'on' : ''} onClick={() => onChange({ appScope: 'all' })}>All apps</button>
+              <button role="radio" aria-checked={scope === 'only'} className={scope === 'only' ? 'on' : ''} onClick={() => onChange({ appScope: 'only' })}>Only these</button>
+              <button role="radio" aria-checked={scope === 'except'} className={scope === 'except' ? 'on' : ''} onClick={() => onChange({ appScope: 'except' })}>All except</button>
+            </div>
+            {scope !== 'all' && (
+              <div className="apps">
+                <div className="apps-add">
+                  <select value={pick} aria-label="Running apps" onChange={(e) => setPick(e.target.value)}>
+                    <option value="">{loadingApps ? 'Scanning running apps…' : (available.length ? 'Pick a running app…' : 'No other apps detected')}</option>
+                    {available.map((a) => <option key={a} value={a}>{a}</option>)}
+                  </select>
+                  <button className="btn sm" onClick={scan} aria-label="Rescan running apps" title="Rescan running apps"><Icon name="refresh" size={14} /></button>
+                </div>
+                <div className="apps-add">
+                  <input placeholder="…or type an .exe name" value={pick} aria-label="App executable name"
+                         onChange={(e) => setPick(e.target.value)}
+                         onKeyDown={(e) => { if (e.key === 'Enter') addApp(pick); }} />
+                  <button className="btn primary sm" disabled={!pick} onClick={() => addApp(pick)}>Add</button>
+                </div>
+                {!appsSupported && <p className="pref-intro">App detection isn’t available on this platform yet. Type the executable name instead.</p>}
+                <div className="chips">
+                  {appList.length === 0 && <span className="dim small">No apps added yet.</span>}
+                  {appList.map((a) => (
+                    <span className="chip" key={a}>{a}<button onClick={() => removeApp(a)} aria-label={`Remove ${a}`} title="Remove"><Icon name="x" size={12} /></button></span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === 'Updates' && (
+          <section className="pref-sec">
+            <h3>Updates</h3>
+            <PrefRow title={`Snippy v${version || '—'}`} hint={updateMessage(upd)}>
+              <button className="btn sm" onClick={checkUpdates} disabled={updBusy}>
+                <Icon name="refresh" size={14} /> {upd.status === 'checking' ? 'Checking…' : 'Check now'}
+              </button>
+            </PrefRow>
+            {upd.status === 'downloaded' && (
+              <div className="pref-callout">
+                <span>Version {upd.version} is ready to install.</span>
+                <button className="btn primary sm" onClick={() => window.api.installUpdate()}>Restart &amp; install</button>
+              </div>
+            )}
+            <PrefRow as="label" title="Check for updates on launch">
+              <Toggle small on={settings.autoUpdate !== false} onChange={() => onChange({ autoUpdate: settings.autoUpdate === false })} />
+            </PrefRow>
+          </section>
+        )}
+
+        {tab === 'Data' && (
+          <section className="pref-sec">
+            <h3>Your snippets</h3>
+            <PrefRow title="Snippets folder" hint="Where your library and automatic backups are stored.">
+              <button className="btn sm" onClick={() => window.api.revealData()}><Icon name="folderOpen" size={14} /> Open folder</button>
+            </PrefRow>
+            <p className="pref-intro">
+              Every change also writes a shareable copy to <code>My Snippets.snippy</code>. Copy that file to another
+              computer and use File ▸ Import. Older versions are kept in the <code>backups</code> subfolder.
+            </p>
+          </section>
+        )}
+      </div>
     </Modal>
   );
 }
 
 function About({ onClose, version }) {
   return (
-    <Modal title="About Snippy" onClose={onClose}>
+    <Modal title="About Snippy" onClose={onClose} size="sm">
       <div className="about">
-        <div className="about-logo">»</div>
+        <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim">Version {version || '0.1.3'}</p>
+        <p className="dim small">Version {version || '0.1.4'}</p>
         <p>
-          Snippy is a <b>text expander</b>. You give short abbreviations (like <code>;sig</code>)
-          their own longer text, and whenever you type that abbreviation in any app, Snippy
-          instantly replaces it with the full text. Organize snippets into groups, enable or
-          disable a group at any time, and carry your whole library between computers by
-          exporting and importing a <code>.snippy</code> file.
+          Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
+          longer text, and whenever you type one in any app, Snippy replaces it with the full text.
+          Organize snippets into groups, switch groups on and off, and move your library between
+          computers with a <code>.snippy</code> file.
         </p>
-        <p className="dim small">Runs quietly in your system tray. Built with Electron + React.</p>
+        <p className="dim small">Runs in your system tray. Built with Electron and React.</p>
         <div className="about-footer">
           <div>Made by <b>KnightVoice</b></div>
           <div className="dim small">All rights reserved © 2026</div>
@@ -944,6 +1342,7 @@ function About({ onClose, version }) {
   );
 }
 
+
 function Shortcuts({ onClose }) {
   const rows = [
     ['New snippet', 'Ctrl + N'],
@@ -952,6 +1351,9 @@ function Shortcuts({ onClose }) {
     ['Copy selected snippet', 'Ctrl + C'],
     ['Delete selected snippet', 'Delete'],
     ['Undo (text edits & deletes)', 'Ctrl + Z'],
+    ['Redo', 'Ctrl + Y'],
+    ['Search snippets', 'Ctrl + F'],
+    ['Move between snippets', '↑ / ↓'],
     ['Open Preferences', 'Ctrl + ,']
   ];
   return (
@@ -963,7 +1365,7 @@ function Shortcuts({ onClose }) {
           ))}
         </tbody>
       </table>
-      <p className="dim small">Copy and Delete apply to the snippet selected in the list (not while you’re editing a text box). Global enable/disable/toggle and the <b>quick-search popup</b> hotkeys are set in Preferences ▸ Hotkeys and work in any app.</p>
+      <p className="dim small" style={{ marginTop: 14 }}>Copy and Delete apply to the snippet selected in the list (not while you’re editing a text box). Global enable/disable/toggle and the <b>quick-search popup</b> hotkeys are set in Preferences ▸ Hotkeys and work in any app.</p>
     </Modal>
   );
 }
@@ -1020,7 +1422,9 @@ function Stats({ stats, groups, onClose }) {
   );
 }
 
-function Macros({ onClose }) {
+function Macros({ onClose, onInsert, target, snippets = [], focus }) {
+  const reuseRef = useRef(null);
+  useEffect(() => { if (focus === 'reuse' && reuseRef.current) reuseRef.current.scrollIntoView({ block: 'start' }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const sections = [
     {
       title: 'Date & time',
@@ -1049,6 +1453,12 @@ function Macros({ onClose }) {
         ['{field:Name=Alex}', 'Same, but pre-filled with a default (“Alex”) you can keep or overwrite.'],
         ['{area:Notes}', 'A fill-in prompt with a larger, multi-line box — for longer answers.']
       ]
+    },
+    {
+      title: 'Reuse',
+      rows: [
+        ['{snippet:;sig}', 'Inserts another snippet by its abbreviation — e.g. your signature at the end of every email template. Its macros and fill-ins work too, and it can come from a group that’s switched off.']
+      ]
     }
   ];
   return (
@@ -1058,14 +1468,22 @@ function Macros({ onClose }) {
         snippet fires. You can mix several in one snippet. Reuse the same <code>{'{field:Label}'}</code>
         {' '}twice and it only asks once.
       </p>
+      {onInsert
+        ? <div className="macro-callout"><Icon name="plus" size={14} stroke={2.4} /><span>Click any macro to insert it at the cursor in <b>{target}</b>.</span></div>
+        : <div className="macro-callout muted">Open a snippet first to insert macros from this list.</div>}
       {sections.map((sec) => (
         <div className="macro-sec" key={sec.title}>
           <h3 className="stats-h">{sec.title}</h3>
           <table className="macro-table">
             <tbody>
               {sec.rows.map(([code, desc]) => (
-                <tr key={code}>
-                  <td><code className="abbr">{code}</code></td>
+                <tr key={code} className={onInsert ? 'insertable' : ''} onClick={onInsert ? () => onInsert(code) : undefined}>
+                  <td>
+                    {onInsert
+                      ? <button type="button" className="macro-chip" title={`Insert ${code} at the cursor`}
+                                onClick={(e) => { e.stopPropagation(); onInsert(code); }}>{code}</button>
+                      : <code className="abbr">{code}</code>}
+                  </td>
                   <td className="mac-desc">{desc}</td>
                 </tr>
               ))}
@@ -1073,8 +1491,30 @@ function Macros({ onClose }) {
           </table>
         </div>
       ))}
+      <div className="macro-sec" ref={reuseRef}>
+        <h3 className="stats-h">Your snippets</h3>
+        {snippets.length === 0
+          ? <p className="dim small">Snippets with an abbreviation show up here so you can insert them into this one.</p>
+          : (
+            <table className="macro-table">
+              <tbody>
+                {snippets.map((sn) => {
+                  const tok = `{snippet:${sn.abbreviation}}`;
+                  return (
+                    <tr key={sn.id} className={onInsert ? 'insertable' : ''} onClick={onInsert ? () => onInsert(tok) : undefined}>
+                      <td>{onInsert
+                        ? <button type="button" className="macro-chip" onClick={(e) => { e.stopPropagation(); onInsert(tok); }}>{tok}</button>
+                        : <code className="abbr">{tok}</code>}</td>
+                      <td className="mac-desc">{sn.label || (sn.expansion || '').slice(0, 60) || 'Untitled'} <span className="dim">· {sn.groupName}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+      </div>
       <p className="dim small">
-        <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
+        <code>{'{cursor}'}</code> works in plain-text snippets only. <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
         trigger: <code>;sig</code> stays as written, <code>;Sig</code> Capitalizes it, and
         {' '}<code>;SIG</code> makes it ALL CAPS.
       </p>
@@ -1090,11 +1530,11 @@ function TestPage({ hit, enabled, onClose }) {
         This is a safe scratch pad. Type one of your abbreviations below and watch it expand —
         exactly like it will in any other app.
       </p>
-      {!enabled && <div className="banner warn" style={{ borderRadius: 8, margin: '0 0 10px' }}>Expansion is currently off — turn it on (top right) to test.</div>}
+      {!enabled && <div className="banner warn inline"><Icon name="alert" size={15} /> Expansion is paused. Turn it on in the top-right corner to test.</div>}
       <textarea className="test-area" autoFocus spellCheck={false}
-                placeholder="Try typing  ;sig  or  @@  here …" />
+                placeholder="Type one of your abbreviations here…" />
       {recent
-        ? <div className="test-ok">✓ Nice! “{hit.abbreviation}” expanded perfectly — your snippets are working beautifully. 🎉</div>
+        ? <div className="test-ok"><Icon name="checkCircle" size={16} /> “{hit.abbreviation}” expanded. Your snippets are working.</div>
         : <div className="test-hint">Waiting for an expansion… type one of your triggers above.</div>}
     </Modal>
   );

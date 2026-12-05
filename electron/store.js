@@ -108,6 +108,10 @@ function normalizeSnippet(s) {
     abbreviation: String(s.abbreviation || '').trim(),
     expansion: String(s.expansion == null ? '' : s.expansion),
     label: String(s.label || ''),
+    // 'plain' (default) or 'rich'. Rich snippets keep HTML in `html`; `expansion`
+    // then holds a plain-text copy used for search and as a fallback.
+    format: s.format === 'rich' ? 'rich' : 'plain',
+    html: s.format === 'rich' ? String(s.html || '') : '',
     createdAt: s.createdAt || now,
     updatedAt: s.updatedAt || now
   };

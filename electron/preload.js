@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('api', {
   copyText: (text) => ipcRenderer.invoke('copy-text', text),
   revealData: () => ipcRenderer.invoke('reveal-data'),
   setTestMode: (on) => ipcRenderer.invoke('set-test-mode', on),
+  previewSnippet: (snip) => ipcRenderer.invoke('preview-snippet', snip),
+  readClipboardImage: () => ipcRenderer.invoke('read-clipboard-image'),
+  fetchImage: (url) => ipcRenderer.invoke('fetch-image', url),
   // updates
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
   getUpdateState: () => ipcRenderer.invoke('get-update-state'),

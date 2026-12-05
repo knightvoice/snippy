@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Icon from './icons.jsx';
 
 // Frameless spotlight-style popup: search the whole library and insert a
 // snippet into the app the user was in when they pressed the hotkey.
@@ -51,21 +52,29 @@ export default function SearchOverlay() {
 
   return (
     <div className="popup-root search theme-dark" onKeyDown={onKeyDown}>
-      <input ref={inputRef} className="search-input" placeholder="Search snippets — type an abbreviation or word…"
-             value={q} onChange={(e) => setQ(e.target.value)} spellCheck={false} />
-      <ul className="search-list" ref={listRef}>
+      <div className="search-top">
+        <Icon name="search" size={18} className="search-ic" />
+        <input ref={inputRef} className="search-input" placeholder="Search by abbreviation, label or text"
+               aria-label="Search snippets" value={q} onChange={(e) => setQ(e.target.value)} spellCheck={false} />
+      </div>
+      <ul className="search-list" ref={listRef} role="listbox" aria-label="Snippets">
         {results.length === 0 && <li className="search-empty">No matching snippets.</li>}
         {results.map((s, i) => (
-          <li key={s.id} className={`search-row ${i === active ? 'active' : ''}`}
+          <li key={s.id} role="option" aria-selected={i === active} className={`search-row ${i === active ? 'active' : ''}`}
               onMouseEnter={() => setActive(i)} onClick={() => choose(s)}>
             <code className="abbr">{s.abbreviation || '—'}</code>
-            <span className="s-label">{s.label || (s.expansion || '').slice(0, 50) || 'untitled'}</span>
-            <span className="s-preview">{(s.expansion || '').replace(/\s+/g, ' ').slice(0, 60)}</span>
+            <span className="s-main">
+              <span className="s-label">{s.label || (s.expansion || '').slice(0, 50) || 'Untitled'}</span>
+              <span className="s-preview">{(s.expansion || '').replace(/\s+/g, ' ').slice(0, 80)}</span>
+            </span>
+            <span className="s-group">{s.groupName}</span>
           </li>
         ))}
       </ul>
       <div className="search-foot">
-        <span className="dim small">↑↓ to move · Enter to insert · Esc to close</span>
+        <span><span className="kbd">↑</span><span className="kbd">↓</span> move</span>
+        <span><span className="kbd">Enter</span> insert</span>
+        <span><span className="kbd">Esc</span> close</span>
       </div>
     </div>
   );

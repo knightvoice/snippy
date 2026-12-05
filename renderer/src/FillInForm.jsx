@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import Icon from './icons.jsx';
 
 // Frameless popup: collects {field:...} values, then main composes + injects
 // the finished snippet into the app the user was typing in.
@@ -39,25 +40,25 @@ export default function FillInForm() {
     <div className="popup-root fillin theme-dark" onKeyDown={onKeyDown}>
       <div className="popup-head">
         <span className="popup-title">Fill in{label ? `: ${label}` : ''}</span>
-        <button className="iconbtn" onClick={cancel} title="Cancel (Esc)">✕</button>
+        <button className="iconbtn" onClick={cancel} aria-label="Cancel" title="Cancel (Esc)"><Icon name="x" /></button>
       </div>
       <div className="popup-body">
         {fields.length === 0 && <p className="dim small">No fields.</p>}
         {fields.map((f, i) => (
           <div className="field" key={f.key}>
-            <label>{f.label}</label>
+            <label htmlFor={'fi-' + i}>{f.label}</label>
             {f.multiline ? (
-              <textarea ref={i === 0 ? firstRef : null} rows={3} value={values[f.key] || ''}
+              <textarea id={'fi-' + i} ref={i === 0 ? firstRef : null} rows={3} value={values[f.key] || ''}
                         onChange={(e) => set(f.key, e.target.value)} />
             ) : (
-              <input ref={i === 0 ? firstRef : null} value={values[f.key] || ''}
+              <input id={'fi-' + i} ref={i === 0 ? firstRef : null} value={values[f.key] || ''}
                      onChange={(e) => set(f.key, e.target.value)} />
             )}
           </div>
         ))}
       </div>
       <div className="popup-foot">
-        <span className="dim small">Enter to insert · Esc to cancel</span>
+        <span className="dim small"><span className="kbd">Enter</span> insert · <span className="kbd">Esc</span> cancel</span>
         <div className="spacer" />
         <button className="btn sm" onClick={cancel}>Cancel</button>
         <button className="btn primary sm" onClick={submit}>Insert</button>

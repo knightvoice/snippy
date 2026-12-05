@@ -60,6 +60,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Windows code signing (removes the SmartScreen "unknown publisher"
+          # warning). Add these repository secrets once you have a certificate
+          # issued to KnightVoice: WIN_CSC_LINK = the .pfx file as base64,
+          # WIN_CSC_KEY_PASSWORD = its password. While they're empty the
+          # installer is built unsigned, exactly as before.
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

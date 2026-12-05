@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, MenuItem, ipcMain, nativeImage, shell, dialog, globalShortcut, clipboard } = require('electron');
+const { app, BrowserWindow, Tray, Menu, MenuItem, ipcMain, nativeImage, shell, dialog, globalShortcut, clipboard, net } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const store = require('./store');
@@ -118,12 +118,15 @@ function findSnippet(id) {
 
 // Put text on the clipboard, re-activate the window the user was typing in,
 // then paste. Used by both fill-in forms and the quick-search popup.
-async function injectToTarget(handle, text, caretLeft) {
+async function injectToTarget(handle, text, caretLeft, html) {
   if (!injector.supported) return;
   const prev = clipboard.readText();
-  clipboard.writeText(text);
   if (handle && activeapp.focusWindow) { try { activeapp.focusWindow(handle); } catch {} }
   await delay(140); // let the OS settle focus on the target window
+  // Stage the clipboard after focusing, so rich output can adapt to the target app.
+  if (html) engine.writeRichClipboard(html, text, engine.clipboardOwner);
+  else clipboard.writeText(text);
+  await delay(30);
   engine.suppressEvents(injector.pasteEventCount(0, caretLeft));
   injector.pasteExpansion(0, caretLeft);
   setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 300);
@@ -136,6 +139,15 @@ function notifyRenderer() {
 }
 
 const { csvToSnippets, espansoToSnippets } = require('./importers');
+
+// Snippy's windows only ever show Snippy. Clicking a link (in the rich-text
+// editor or the preview), dropping a file or URL onto a window, or anything
+// that tries window.open() is blocked, so the app can't get stuck on a web page.
+app.on('web-contents-created', (_e, contents) => {
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  contents.on('will-navigate', (e) => e.preventDefault());
+  contents.on('will-redirect', (e) => e.preventDefault());
+});
 
 // --- apply settings-derived side effects (engine, hotkeys, spellcheck, tray) ---
 function applyAll() {
@@ -195,7 +207,7 @@ function createWindow(opts) {
   if (mainWindow) { if (wantShow) { mainWindow.show(); mainWindow.focus(); } return; }
   mainWindow = new BrowserWindow({
     width: 1000, height: 680, minWidth: 780, minHeight: 500, show: wantShow,
-    title: 'Snippy', icon: ICON_PATH, backgroundColor: '#0f1115',
+    title: 'Snippy', icon: ICON_PATH, backgroundColor: '#101216',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, spellcheck: true
@@ -229,14 +241,15 @@ function createWindow(opts) {
   });
 
   mainWindow.on('close', (e) => { if (!quitting) { e.preventDefault(); mainWindow.hide(); } });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  try { engine.clipboardOwner = mainWindow.getNativeWindowHandle(); } catch {}
+  mainWindow.on('closed', () => { mainWindow = null; engine.clipboardOwner = null; });
 }
 
 // --- frameless popup windows (fill-in form + quick search) ---
 function createPopup(hash, width, height) {
   const win = new BrowserWindow({
     width, height, show: false, frame: false, resizable: false, movable: true,
-    alwaysOnTop: true, skipTaskbar: true, backgroundColor: '#0f1115',
+    alwaysOnTop: true, skipTaskbar: true, backgroundColor: '#101216',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, spellcheck: true
@@ -263,7 +276,7 @@ function hidePopup(win) {
 }
 
 function openFillIn(payload) {
-  pendingFill = { handle: payload.handle, template: payload.template, method: payload.method, snippet: payload.snippet, gid: payload.gid };
+  pendingFill = { handle: payload.handle, template: payload.template, rich: !!payload.rich, method: payload.method, snippet: payload.snippet, gid: payload.gid };
   if (!fillWindow || fillWindow.isDestroyed()) fillWindow = createPopup('fillin', 480, 440);
   showPopup(fillWindow, () => fillWindow.webContents.send('fillin-show', {
     fields: payload.fields,
@@ -323,6 +336,7 @@ if (!app.requestSingleInstanceLock()) {
         mainWindow.webContents.send('expanded', { ...info, playSound: !!data.settings.playSound });
       }
     };
+    engine.isOwnAppFocused = () => !!BrowserWindow.getFocusedWindow();
     engine.onFillIn = (payload) => { try { openFillIn(payload); } catch (e) { console.error('[fillin]', e); } };
     engine.onCounter = (counters) => { data.counters = counters; scheduleStatsSave(); };
     engine.initCounters(data.counters || {});
@@ -363,6 +377,32 @@ ipcMain.handle('copy-text', (_e, text) => {
   try { require('electron').clipboard.writeText(String(text || '')); return true; } catch { return false; }
 });
 
+// Live preview for the editor: what this (unsaved) draft would produce.
+ipcMain.handle('preview-snippet', (_e, snip) => {
+  try { return engine.preview(snip || {}); } catch (e) { return { error: e.message }; }
+});
+
+// Image on the OS clipboard (screenshots, images copied from Paint/Explorer…)
+// as a PNG data URL, for pasting into the rich-text editor.
+ipcMain.handle('read-clipboard-image', () => {
+  try { const img = clipboard.readImage(); return img.isEmpty() ? null : img.toDataURL(); } catch { return null; }
+});
+
+// Download a web image (e.g. a GIF copied from a website) so the snippet keeps
+// its own copy instead of depending on that site. Images only, 8 MB max.
+ipcMain.handle('fetch-image', async (_e, url) => {
+  try {
+    if (!/^https:\/\//i.test(String(url))) return null;
+    const res = await net.fetch(url);
+    if (!res.ok) return null;
+    const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!/^image\/(png|jpe?g|gif|webp|bmp)$/.test(type)) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > 8 * 1024 * 1024) return null;
+    return `data:${type};base64,${buf.toString('base64')}`;
+  } catch { return null; }
+});
+
 ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
 
 // --- updates ---
@@ -397,8 +437,8 @@ ipcMain.handle('submit-fillin', async (_e, values) => {
   const p = pendingFill; pendingFill = null;
   hidePopup(fillWindow);
   if (!p) return false;
-  const { text, caretLeft } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id);
-  await injectToTarget(p.handle, text, caretLeft);
+  const { text, caretLeft, html } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id, p.rich);
+  await injectToTarget(p.handle, text, caretLeft, html);
   const abbrevLen = (p.snippet.abbreviation || '').length;
   bumpStats(p.snippet.id, Math.max(0, text.length - abbrevLen));
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -418,8 +458,9 @@ ipcMain.handle('insert-snippet', async (_e, snippetId) => {
   hidePopup(searchWindow);
   const found = findSnippet(snippetId);
   if (!found) return false;
-  const { text, caretLeft } = engine.composeFill(found.snip.expansion || '', {}, found.snip.id); // fields -> defaults
-  await injectToTarget(t, text, caretLeft);
+  const src = engine.source(found.snip);
+  const { text, caretLeft, html } = engine.composeFill(src.raw, {}, found.snip.id, src.rich); // fields -> defaults
+  await injectToTarget(t, text, caretLeft, html);
   bumpStats(snippetId, Math.max(0, text.length - (found.snip.abbreviation || '').length));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('expanded', {

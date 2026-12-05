@@ -4,10 +4,14 @@
 // A global low-level keyboard hook feeds a match engine; on a hit we erase the
 // trigger and inject the expansion.
 const { uIOhook } = require('uiohook-napi');
-const { clipboard } = require('electron');
+const { clipboard, nativeImage } = require('electron');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const injector = require('./injector');
 const activeapp = require('./activeapp');
+const filedrop = require('./filedrop');
 
 // Expansions at/over this length (or containing a newline) are inserted
 // atomically via the clipboard instead of typed key-by-key, so they appear in
@@ -84,13 +88,54 @@ function parseFields(raw) {
 }
 
 // Replace {field:...}/{area:...} with the user's submitted values.
-function fillTemplate(template, values) {
+function fillTemplate(template, values, rich) {
   if (!template) return '';
   return template.replace(FIELD_RE, (m, type, label, def) => {
     const key = (label || '').trim();
     const v = values && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined;
-    if (v != null && v !== '') return v;
-    return def != null ? def : '';
+    const out = (v != null && v !== '') ? v : (def != null ? def : '');
+    return rich ? textToHtml(out) : out;
+  });
+}
+
+// ------------------------------------------------------------------
+// Rich text helpers. A rich snippet stores HTML in snip.html (plus a plain-text
+// copy in snip.expansion for search, typing fallback and the Test pad).
+// ------------------------------------------------------------------
+function escapeHtml(t) {
+  return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function textToHtml(t) { return escapeHtml(t).replace(/\r?\n/g, '<br>'); }
+function htmlToText(html) {
+  return String(html || '')
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|blockquote|tr)>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\s+$/, '');
+}
+const isRich = (snip) => !!(snip && snip.format === 'rich' && snip.html);
+const snippetSource = (snip) => (isRich(snip) ? snip.html : (snip && snip.expansion) || '');
+
+// ------------------------------------------------------------------
+// {snippet:ABBR} — insert another snippet's content (its own macros, fill-ins
+// and nested snippets come along). Cycles and runaway depth resolve to ''.
+// ------------------------------------------------------------------
+const NESTED_RE = /\{snippet:([^}]+)\}/gi;
+function resolveNested(raw, rich, lookup, depth = 0, seen = new Set()) {
+  if (!raw || depth > 6 || !/\{snippet:/i.test(raw)) return raw || '';
+  return raw.replace(NESTED_RE, (m, abbr) => {
+    const key = abbr.trim().toLowerCase();
+    const inner = lookup(key);
+    if (!inner || seen.has(inner.id)) return '';
+    const next = new Set(seen); next.add(inner.id);
+    let body;
+    if (rich) body = isRich(inner) ? inner.html : textToHtml(inner.expansion || '');
+    else body = isRich(inner) ? htmlToText(inner.html) : (inner.expansion || '');
+    return resolveNested(body, rich, lookup, depth + 1, next);
   });
 }
 
@@ -128,7 +173,7 @@ function applyMacros(raw, ctx) {
     try { return crypto.randomUUID(); } catch { return ''; }
   });
   out = out.replace(/\{counter\}/gi, () => String(ctx && ctx.counter ? ctx.counter() : 0));
-  try { out = out.replace(/\{clipboard\}/gi, () => clipboard.readText()); } catch {}
+  try { out = out.replace(/\{clipboard\}/gi, () => (ctx && ctx.rich ? textToHtml(clipboard.readText()) : clipboard.readText())); } catch {}
   return out;
 }
 
@@ -137,6 +182,8 @@ function applyMacros(raw, ctx) {
 function renderTemplate(raw, ctx) {
   let out = applyMacros(raw, ctx);
   let caretLeft = 0;
+  // {cursor} can't be placed reliably inside pasted rich text; drop it there.
+  if (ctx && ctx.rich) return { text: out.replace(/\{cursor\}/gi, ''), caretLeft: 0 };
   if (/\{cursor\}/i.test(out)) {
     const MARK = '\u0000';
     let placed = false;
@@ -236,6 +283,14 @@ class Engine {
       }
     };
     visit('');
+    // For {snippet:ABBR}: every snippet by abbreviation, enabled ones first, so a
+    // disabled group can still hold reusable building blocks.
+    this.allByAbbrev = new Map();
+    for (const [k, rec] of this.byAbbrev) this.allByAbbrev.set(k, rec.snip);
+    for (const g of this.groups) for (const s of (g.snippets || [])) {
+      const k = (s.abbreviation || '').toLowerCase();
+      if (k && !this.allByAbbrev.has(k)) this.allByAbbrev.set(k, s);
+    }
     this.buffer = '';
     // Drop per-snippet counters whose snippet no longer exists, so deleting a
     // snippet resets its {counter} (a fresh snippet starts again at 1).
@@ -271,9 +326,36 @@ class Engine {
 
   // Apply macros + cursor for a finished template (used by the fill-in flow).
   // snipId ties any {counter} to the snippet that fired.
-  render(raw, snipId) { return renderTemplate(raw, { counter: () => this._nextCounter(snipId) }); }
-  composeFill(template, values, snipId) { return this.render(fillTemplate(template, values), snipId); }
+  render(raw, snipId, rich) { return renderTemplate(raw, { rich, counter: () => this._nextCounter(snipId) }); }
+  composeFill(template, values, snipId, rich) {
+    const out = this.render(fillTemplate(template, values, rich), snipId, rich);
+    return rich ? { text: htmlToText(out.text), html: out.text, caretLeft: 0 } : out;
+  }
   parseFields(raw) { return parseFields(raw); }
+
+  // Full source of a snippet with every {snippet:...} expanded.
+  _lookup(key) { return (this.allByAbbrev && this.allByAbbrev.get(key)) || null; }
+  source(snip) {
+    const rich = isRich(snip);
+    const seen = new Set(snip && snip.id ? [snip.id] : []);
+    return { raw: resolveNested(snippetSource(snip), rich, (k) => this._lookup(k), 0, seen), rich };
+  }
+
+  // What a snippet will produce, without side effects: counters aren't advanced,
+  // fill-ins show their default (or [Label]). Used by the editor's live preview.
+  preview(snip) {
+    const { raw, rich } = this.source(snip);
+    const filled = raw.replace(FIELD_RE, (m, type, label, def) => {
+      const v = def != null && def !== '' ? def : '[' + label.trim() + ']';
+      return rich ? textToHtml(v) : v;
+    });
+    const next = (this.counters[snip.id] || 0) + 1;
+    const out = renderTemplate(filled, { rich, counter: () => next });
+    if (rich) return { rich: true, html: out.text, text: htmlToText(out.text) };
+    const t = out.text;
+    const pos = t.length - out.caretLeft;
+    return { rich: false, text: t, cursorAt: /\{cursor\}/i.test(filled) ? pos : -1 };
+  }
 
   // Let main add to the suppression counter for keystrokes it injects itself
   // (fill-in / quick-search paste happen from the main process).
@@ -286,6 +368,9 @@ class Engine {
   // Is the current foreground app one we should expand in?
   _appAllowed() {
     if (this.testMode) return true; // in-app test page: always expand
+    // Never expand inside Snippy's own windows (editor, preferences, popups):
+    // typing an abbreviation into the snippet editor must stay literal text.
+    try { if (this.isOwnAppFocused && this.isOwnAppFocused()) return false; } catch {}
     if (this.appScope === 'all' || !this.appList || this.appList.length === 0) return true;
     if (!activeapp.supported) return true; // fail open if we can't detect
     const fg = activeapp.getForegroundApp();
@@ -358,7 +443,7 @@ class Engine {
   }
 
   _expand(typed, snip, gid) {
-    const raw = snip.expansion || '';
+    const { raw, rich } = this.source(snip);
     const backspaces = typed.length;
     this.buffer = '';
     this.lastExpansion = { abbreviation: snip.abbreviation, label: snip.label || snip.abbreviation, id: snip.id, groupId: gid };
@@ -373,11 +458,28 @@ class Engine {
       let handle = null;
       try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
       console.log(`[engine] fill-in "${typed}" (${fields.length} field${fields.length === 1 ? '' : 's'})`);
-      try { this.onFillIn({ template: raw, fields, handle, method: this.method, snippet: { id: snip.id, label: snip.label, abbreviation: snip.abbreviation }, gid }); } catch {}
+      try { this.onFillIn({ template: raw, rich, fields, handle, method: this.method, snippet: { id: snip.id, label: snip.label, abbreviation: snip.abbreviation }, gid }); } catch {}
       return;
     }
 
-    let { text, caretLeft } = this.render(raw, snip.id);
+    let { text, caretLeft } = this.render(raw, snip.id, rich);
+    if (rich) {
+      // Rich text always goes in through the clipboard as HTML (+ a plain copy).
+      const html = text;
+      text = htmlToText(html);
+      const prev = clipboard.readText();
+      writeRichClipboard(html, text, this.clipboardOwner);
+      setTimeout(() => {
+        this.suppress += injector.pasteEventCount(backspaces, 0);
+        this._armSuppress();
+        injector.pasteExpansion(backspaces, 0);
+        setTimeout(() => { try { clipboard.writeText(prev); } catch {} }, 400);
+      }, INJECT_DELAY_MS);
+      console.log(`[engine] expanded "${typed}" -> rich (${html.length} bytes html)`);
+      const info = { ...this.lastExpansion, chars: text.length, savedChars: Math.max(0, text.length - backspaces) };
+      if (this.onExpand) { try { this.onExpand(info); } catch {} }
+      return;
+    }
     if (this.smartCase) text = adaptCase(text, typed, snip.abbreviation);
 
     const usePaste = this.method === 'paste'
@@ -411,6 +513,66 @@ class Engine {
   }
 }
 
+// Clipboard HTML fragment. A meta charset keeps non-ASCII text intact in apps
+// that read CF_HTML (Word, Outlook, browsers).
+function wrapHtml(html) { return '<meta charset="utf-8">' + html; }
+
+// Office apps (Word, Outlook, OneNote…) ignore images embedded as data: URLs in
+// pasted HTML but do load local files, so for them each image is written to a
+// temp file and referenced by path. Everything else gets the embedded images.
+const OFFICE_EXE = /^(winword|outlook|onenote|powerpnt|excel|mspub)\.exe$/i;
+function dataUrlToFileUrl(url) {
+  const m = /^data:image\/([a-z+.-]+);base64,(.+)$/i.exec(url);
+  if (!m) return null;
+  const ext = m[1].toLowerCase().replace('jpeg', 'jpg');
+  const buf = Buffer.from(m[2], 'base64');
+  const dir = path.join(os.tmpdir(), 'snippy-images');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16) + '.' + ext);
+  if (!fs.existsSync(file)) fs.writeFileSync(file, buf);
+  return 'file:///' + file.replace(/\\/g, '/');
+}
+
+// Everything to put on the clipboard for one rich expansion.
+function richClipboard(html, text) {
+  let target = '';
+  try { const fg = activeapp.getForegroundApp && activeapp.getForegroundApp(); target = (fg && fg.name) || ''; } catch {}
+  let out = html;
+  if (OFFICE_EXE.test(target)) {
+    out = html.replace(/(<img\b[^>]*?\bsrc=")(data:image\/[^"]+)(")/gi, (m, a, u, b) => {
+      try { const f = dataUrlToFileUrl(u); return f ? a + f + b : m; } catch { return m; }
+    });
+  }
+  const payload = { html: wrapHtml(out), text };
+  // A picture-only snippet also goes on the clipboard as a plain image, so it
+  // pastes into apps that don't take HTML at all (chat apps, Paint, …).
+  const pictureOnly = !String(text || '').replace(/\[image\]/g, '').trim();
+  const imgs = [...html.matchAll(/<img\b[^>]*?\bsrc="(data:image\/[^"]+)"/gi)].map((m) => m[1]);
+  if (imgs.length && pictureOnly) {
+    // GIFs (and WebP) can't be a clipboard bitmap without losing the animation,
+    // and Electron can't even decode them, so outside Office they're pasted as
+    // files instead, the way Discord/Slack/Teams expect an uploaded GIF.
+    const animated = imgs.some((u) => !/^data:image\/(png|jpe?g|bmp);/i.test(u));
+    if (animated && !OFFICE_EXE.test(target) && filedrop.supported) {
+      const files = [];
+      for (const u of imgs) { try { const f = dataUrlToFileUrl(u); if (f) files.push(f.replace(/^file:\/\/\//, '').replace(/\//g, '\\')); } catch {} }
+      if (files.length) payload.files = files;
+    } else if (imgs.length === 1) {
+      try { const img = nativeImage.createFromDataURL(imgs[0]); if (!img.isEmpty()) payload.image = img; } catch {}
+    }
+  }
+  return payload;
+}
+
+// Stage a rich expansion on the clipboard: files for animated picture-only
+// snippets, otherwise HTML + plain text (+ image).
+function writeRichClipboard(html, text, hwnd) {
+  const payload = richClipboard(html, text);
+  if (payload.files && filedrop.writeFiles(payload.files, hwnd)) return;
+  delete payload.files;
+  clipboard.write(payload);
+}
+
 // Backwards-compatible helper (macros only, no counter side effects).
 function renderExpansion(raw) { return renderTemplate(raw, { counter: () => 0 }).text; }
 
@@ -420,3 +582,7 @@ module.exports.renderTemplate = renderTemplate;
 module.exports.parseFields = parseFields;
 module.exports.fillTemplate = fillTemplate;
 module.exports.adaptCase = adaptCase;
+module.exports.htmlToText = htmlToText;
+module.exports.wrapHtml = wrapHtml;
+module.exports.richClipboard = richClipboard;
+module.exports.writeRichClipboard = writeRichClipboard;
