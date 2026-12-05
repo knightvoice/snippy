@@ -718,6 +718,9 @@ export default function App() {
         </div>
         <MenuBar menus={menus} />
         <div className="spacer" />
+        <button className="btn ghost sm" onClick={() => setShowStats(true)} title="Usage statistics">
+          <Icon name="chart" size={14} /> Usage statistics
+        </button>
         <button className="btn ghost sm" onClick={() => setShowTest(true)}>
           <Icon name="play" size={13} /> Test snippets
         </button>
@@ -949,7 +952,9 @@ export default function App() {
       </div>
 
       {showPrefs && (
-        <Preferences settings={settings} platform={platform} version={version} onChange={setSetting} onClose={() => setShowPrefs(false)} />
+        <Preferences settings={settings} platform={platform} version={version} groups={groups} stats={data.stats || {}}
+                     conflictCount={conflicts.size} onOpenStats={() => { setShowPrefs(false); setShowStats(true); }}
+                     onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
       {showAbout && <About onClose={() => setShowAbout(false)} version={version} />}
       {showShortcuts && <Shortcuts onClose={() => setShowShortcuts(false)} />}
@@ -1138,10 +1143,11 @@ function PrefRow({ title, hint, children, as = 'div' }) {
   );
 }
 
-const PREF_TABS = ['General', 'Expansion', 'Hotkeys', 'Apps', 'Updates', 'Data'];
+const PREF_TABS = ['Your Snippy', 'General', 'Expansion', 'Hotkeys', 'Apps', 'Updates', 'Data'];
+const PREF_EMOJI = { 'Your Snippy': '✂️', General: '⚙️', Expansion: '⚡', Hotkeys: '⌨️', Apps: '🧩', Updates: '🔄', Data: '💾' };
 
-function Preferences({ settings, platform, version, onChange, onClose }) {
-  const [tab, setTab] = useState('General');
+function Preferences({ settings, platform, version, groups = [], stats = {}, conflictCount = 0, onOpenStats, onChange, onClose }) {
+  const [tab, setTab] = useState('Your Snippy');
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
   const [loadingApps, setLoadingApps] = useState(false);
@@ -1185,11 +1191,18 @@ function Preferences({ settings, platform, version, onChange, onClose }) {
       <div className="prefs-nav" role="tablist" aria-orientation="vertical" onKeyDown={onTabKey}>
         {PREF_TABS.map((t) => (
           <button key={t} type="button" role="tab" data-tab={t} aria-selected={tab === t} tabIndex={tab === t ? 0 : -1}
-                  className={`prefs-tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>{t}</button>
+                  className={`prefs-tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
+            <span className="prefs-emoji" aria-hidden="true">{PREF_EMOJI[t]}</span>{t}
+          </button>
         ))}
       </div>
 
       <div className="prefs-panel" role="tabpanel" aria-label={tab}>
+        {tab === 'Your Snippy' && (
+          <YourSnippy version={version} groups={groups} stats={stats} conflictCount={conflictCount} upd={upd}
+                      onUpdates={() => setTab('Updates')} onOpenStats={onOpenStats} />
+        )}
+
         {tab === 'General' && (
           <>
             <section className="pref-sec">
@@ -1326,6 +1339,88 @@ function Preferences({ settings, platform, version, onChange, onClose }) {
         )}
       </div>
     </Modal>
+  );
+}
+
+// Overview of the user's library for Preferences ▸ Your Snippy.
+function libraryInfo(groups) {
+  const all = [];
+  for (const g of groups) for (const s of (g.snippets || [])) all.push({ s, g });
+  const top = groups.filter((g) => !g.parentId);
+  const has = (re) => all.filter(({ s }) => re.test(s.format === 'rich' ? (s.html || '') : (s.expansion || ''))).length;
+  const created = all.map(({ s }) => s.createdAt).filter(Boolean);
+  return {
+    snippets: all.length,
+    groups: top.length,
+    subfolders: groups.length - top.length,
+    groupsOff: groups.filter((g) => g.enabled === false).length,
+    rich: all.filter(({ s }) => s.format === 'rich').length,
+    pictures: all.filter(({ s }) => s.format === 'rich' && /<img/i.test(s.html || '')).length,
+    forms: has(/\{(field|area):/i),
+    nested: has(/\{snippet:/i),
+    empty: all.filter(({ s }) => !s.abbreviation).length,
+    since: created.length ? Math.min(...created) : null
+  };
+}
+
+function YourSnippy({ version, groups, stats, conflictCount, upd, onUpdates, onOpenStats }) {
+  const info = libraryInfo(groups);
+  const expansions = stats.expansions || 0;
+  const charsSaved = stats.charsSaved || 0;
+  const Tile = ({ n, label }) => (
+    <div className="stat-card"><div className="stat-num">{Number(n).toLocaleString()}</div><div className="stat-lbl">{label}</div></div>
+  );
+  const Row = ({ label, value, warn }) => (
+    <tr><td>{label}</td><td className={`lib-val${warn ? ' warn' : ''}`}>{value}</td></tr>
+  );
+  return (
+    <>
+      <section className="pref-sec">
+        <div className="ys-head">
+          <LogoMark size={40} />
+          <div>
+            <h3 className="ys-title">Snippy v{version || '—'}</h3>
+            <p className="dim small">{updateMessage(upd)}</p>
+          </div>
+          <button className="btn sm" onClick={onUpdates}><Icon name="refresh" size={14} /> Updates</button>
+        </div>
+      </section>
+
+      <section className="pref-sec">
+        <h3>📚 Your library</h3>
+        <div className="stats-cards">
+          <Tile n={info.snippets} label={info.snippets === 1 ? 'Snippet' : 'Snippets'} />
+          <Tile n={info.groups} label={info.groups === 1 ? 'Group' : 'Groups'} />
+          <Tile n={info.subfolders} label={info.subfolders === 1 ? 'Subfolder' : 'Subfolders'} />
+        </div>
+        <table className="lib-table">
+          <tbody>
+            <Row label="Rich text snippets" value={info.rich} />
+            <Row label="Snippets with pictures or GIFs" value={info.pictures} />
+            <Row label="Snippets with fill-in forms" value={info.forms} />
+            <Row label="Snippets that use other snippets" value={info.nested} />
+            <Row label="Groups switched off" value={info.groupsOff} />
+            <Row label="Snippets with trigger conflicts" value={conflictCount} warn={conflictCount > 0} />
+            {info.empty > 0 && <Row label="Snippets without an abbreviation" value={info.empty} warn />}
+            {info.since && <Row label="First snippet created" value={new Date(info.since).toLocaleDateString()} />}
+          </tbody>
+        </table>
+      </section>
+
+      <section className="pref-sec">
+        <h3>📊 Usage</h3>
+        <table className="lib-table">
+          <tbody>
+            <Row label="Expansions" value={expansions.toLocaleString()} />
+            <Row label="Characters saved" value={charsSaved.toLocaleString()} />
+            <Row label="Time saved (est.)" value={fmtDuration(charsSaved / 200)} />
+          </tbody>
+        </table>
+        {onOpenStats && (
+          <button className="btn sm ys-more" onClick={onOpenStats}><Icon name="chart" size={14} /> Open usage statistics</button>
+        )}
+      </section>
+    </>
   );
 }
 

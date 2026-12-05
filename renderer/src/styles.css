@@ -591,3 +591,20 @@ body.popup { background: transparent; }
   .field-row { grid-template-columns: 1fr 1fr; }
   .group-field { grid-column: 1 / -1; }
 }
+
+/* ---------------------------------------------------------------------------
+   v0.1.6: preference tab emoji, Your Snippy overview
+   ------------------------------------------------------------------------- */
+.prefs-tab { display: flex; align-items: center; gap: 8px; }
+.prefs-emoji { width: 18px; text-align: center; font-size: 14px; line-height: 1;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+.ys-head { display: flex; align-items: center; gap: 14px; }
+.ys-head > div { flex: 1; min-width: 0; }
+.ys-title { margin: 0 0 2px; font-size: 16px; color: var(--text); text-transform: none; letter-spacing: 0; }
+.ys-head .dim.small { margin: 0; }
+.lib-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.lib-table td { padding: 7px 2px; border-bottom: 1px solid var(--line); color: var(--text-2); }
+.lib-table tr:last-child td { border-bottom: none; }
+.lib-table .lib-val { text-align: right; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.lib-table .lib-val.warn { color: var(--warn-text); }
+.ys-more { margin-top: 10px; }
