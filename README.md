@@ -23,18 +23,72 @@ Download the latest installer from the **Releases** page and run it:
 - **macOS (Apple Silicon, M1 and newer)**: `Snippy-<version>-arm64.dmg`
 - **macOS (Intel)**: `Snippy-<version>-x64.dmg`
 
-On a Mac, drag Snippy into **Applications**. Snippy isn't signed with an Apple Developer ID yet, so
-the first time you open it go to *System Settings ▸ Privacy & Security* and click **Open Anyway**.
-Then allow Snippy under **Accessibility** and **Input Monitoring**, which it needs to type for you.
+Not sure which Mac you have? Apple menu  ▸ **About This Mac**: "Chip: Apple M…" means Apple
+Silicon (`arm64`), "Processor: Intel" means Intel (`x64`).
 
-Snippy keeps running in the system tray after you close the window. Click the tray icon to reopen it.
+Snippy keeps running in the system tray (the menu bar on a Mac) after you close the window. Click
+its icon to reopen it.
+
+### Setting up Snippy on a Mac
+
+Snippy isn't signed with a paid Apple Developer ID yet, so macOS asks you to approve it once, and
+you need to give it permission to read and type keys. The settings live in a different place
+depending on your macOS version: check the Apple menu  in the top-left corner.
+
+**1. Install.** Open the `.dmg`, drag **Snippy** onto the **Applications** folder, then eject the dmg.
+Always run Snippy from Applications, not from inside the dmg.
+
+**2. Open it the first time.** Double-click Snippy in Applications. macOS blocks it: click
+**Done** / **OK** (not "Move to Trash"), then:
+
+| Apple menu shows **System Settings…** (macOS 13 Ventura or newer) | Apple menu shows **System Preferences…** (macOS 11 Big Sur, 12 Monterey) |
+|---|---|
+| System Settings ▸ **Privacy & Security** (left sidebar, blue hand icon) | System Preferences ▸ **Security & Privacy** (house icon) |
+| Scroll to the **very bottom**. Under **Security**: *"Snippy" was blocked…* ▸ **Open Anyway** | Click the 🔒 lock at the bottom-left and enter your password. On the **General** tab: *"Snippy" was blocked…* ▸ **Open Anyway** |
+
+Enter your password and confirm **Open Anyway**. If the button isn't there, open Snippy once more
+and look again: it only shows for about an hour after macOS blocks the app. Tip: press **⌘ Space**
+and type *privacy* to jump straight to the right settings page.
+
+If macOS says **"Snippy is damaged and can't be opened"** instead, it isn't really damaged. Open
+**Terminal** (⌘ Space, type *Terminal*), run this, then open Snippy normally:
+
+```
+xattr -cr /Applications/Snippy.app
+```
+
+**3. Let Snippy read and type keys.** On the same settings page:
+
+| macOS 13 Ventura or newer | macOS 11 Big Sur, 12 Monterey |
+|---|---|
+| Privacy & Security ▸ **Accessibility** ▸ turn on **Snippy** | Security & Privacy ▸ **Privacy** tab ▸ **Accessibility** ▸ tick **Snippy** |
+| Privacy & Security ▸ **Input Monitoring** ▸ turn on **Snippy** | Security & Privacy ▸ **Privacy** tab ▸ **Input Monitoring** ▸ tick **Snippy** |
+
+If Snippy isn't in a list, click **+**, choose Snippy in Applications and click **Open**.
+
+**4. Restart Snippy.** Quit it (Snippy's menu-bar icon ▸ **Quit**, or **⌘Q**) and open it again.
+macOS only applies the new permissions after a restart.
+
+**5. Try it** in another app such as TextEdit or Notes. Snippets never expand inside Snippy's own
+window, so you can type abbreviations while editing; use the **Test** button there instead.
+
+#### Expansion doesn't work on a Mac?
+
+1. **Restart Snippy** (⌘Q, then open it again). This fixes it most of the time, especially right
+   after granting permissions or after an update.
+2. Check the **Expansion** switch (top right) and the snippet's group switch are on.
+3. Close any open password box, and in Terminal untick **Secure Keyboard Entry**: macOS blocks
+   typing helpers while either is active.
+4. Still nothing: quit Snippy, remove it from **Accessibility** and **Input Monitoring** with **−**,
+   open Snippy, add it back to both lists, and restart it once more. Because Snippy isn't signed
+   with a paid certificate, macOS can lose these permissions after an update.
 
 ### Updates
 
 Snippy checks for a new version on launch (or *File ▸ Check for updates*), downloads it in the
 background, and asks whether to restart now or install it the next time you quit.
 On a Mac, Snippy has to be in the Applications folder to update itself, and macOS may ask you to
-allow Accessibility and Input Monitoring again after an update.
+allow Accessibility and Input Monitoring again after an update (see *Expansion doesn't work on a Mac?* below).
 
 ## How to use it
 
