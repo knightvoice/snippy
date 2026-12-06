@@ -1461,7 +1461,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.6'}</p>
+        <p className="dim small">Version {version || '0.1.7'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.

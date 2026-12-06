@@ -46,12 +46,21 @@ const PUNCT = { // keycode: [unshifted, shifted]
 const KP_DIGITS = { 71: '7', 72: '8', 73: '9', 75: '4', 76: '5', 77: '6', 79: '1', 80: '2', 81: '3', 82: '0' };
 
 const KC_BACKSPACE = 14, KC_TAB = 15, KC_ENTER = 28, KC_SPACE = 57, KC_ESC = 1;
+// Shift, Caps Lock and Num Lock on their own don't end a word: pressing Shift
+// to type a capital or a symbol inside an abbreviation must keep what came before.
+const NEUTRAL_KEYS = new Set([42, 3638, 58, 69]);
 
 // Returns { type: 'char', value } | { type: 'back' } | { type: 'boundary' }
-function classify(e) {
-  // Any Ctrl/Alt/Meta combo is a shortcut, not text -> boundary.
-  if (e.ctrlKey || e.altKey || e.metaKey) return { type: 'boundary' };
+function classify(e, mods) {
   const k = e.keycode;
+  if (NEUTRAL_KEYS.has(k)) return null;
+  // Any Ctrl/Alt/Meta combo is a shortcut, not text -> boundary. When Windows
+  // can tell us what is really held, trust it over the hook's flags (which can
+  // stay stuck on after Alt+Tab and then swallow every letter).
+  const ctrl = mods ? mods.ctrl && e.ctrlKey : e.ctrlKey;
+  const alt = mods ? mods.alt && e.altKey : e.altKey;
+  const meta = mods ? mods.meta && e.metaKey : e.metaKey;
+  if (ctrl || alt || meta) return { type: 'boundary' };
   const shift = !!e.shiftKey;
 
   if (k === KC_BACKSPACE) return { type: 'back' };
@@ -517,6 +526,8 @@ class Engine {
     if (this.running) return;
     uIOhook.on('keydown', (e) => this._onKey(e, true));
     uIOhook.on('keyup', (e) => this._onKey(e, false));
+    // Clicking moves the text cursor somewhere else: start a fresh word.
+    uIOhook.on('mousedown', () => { this.buffer = ''; });
     uIOhook.start();
     this.running = true;
     console.log(`[engine] hook started. injector supported=${injector.supported}, platform=${process.platform}, snippets=${this.byAbbrev.size}`);
@@ -538,8 +549,15 @@ class Engine {
     if (!this.enabled) return;
     if (this.paused || this.busy) { this.buffer = ''; return; } // a popup is open / a sequence is running
 
-    const info = classify(e);
+    const info = classify(e, (e.ctrlKey || e.altKey || e.metaKey) && activeapp.modifiersDown ? activeapp.modifiersDown() : null);
     if (!info) return;
+
+    // Typing in a different window than last time: what was typed over there
+    // isn't part of this word (e.g. after Alt+Tab or a click on the taskbar).
+    if (info.type === 'char' && activeapp.getForegroundId) {
+      const fg = activeapp.getForegroundId();
+      if (fg != null && fg !== this.lastForeground) { this.buffer = ''; this.lastForeground = fg; }
+    }
 
     if (info.type === 'boundary') { this.buffer = ''; return; }
     if (info.type === 'back') { this.buffer = this.buffer.slice(0, -1); return; }

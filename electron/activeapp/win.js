@@ -24,6 +24,7 @@ try {
   const BringWindowToTop = user32.func('bool BringWindowToTop(void* hWnd)');
   const ShowWindow = user32.func('bool ShowWindow(void* hWnd, int nCmdShow)');
   const IsIconic = user32.func('bool IsIconic(void* hWnd)');
+  const GetAsyncKeyState = user32.func('int16 GetAsyncKeyState(int vKey)');
   const SW_RESTORE = 9;
 
   const OpenProcess = kernel32.func('void* OpenProcess(uint32 access, bool inherit, uint32 pid)');
@@ -103,7 +104,20 @@ try {
     } catch { return false; }
   }
 
-  impl = { supported: true, getForegroundApp, listApps, getForegroundHandle, focusWindow };
+  // A number that changes whenever a different window comes to the front, so
+  // the engine can forget what was typed in the previous window.
+  function getForegroundId() {
+    try { const h = GetForegroundWindow(); return h ? Number(koffi.address(h)) : 0; } catch { return null; }
+  }
+
+  // Which modifier keys are physically held right now (asked from Windows,
+  // not from the hook's own bookkeeping, which can miss a key-up after Alt+Tab).
+  const down = (vk) => (GetAsyncKeyState(vk) & 0x8000) !== 0;
+  function modifiersDown() {
+    try { return { ctrl: down(0x11), alt: down(0x12), meta: down(0x5B) || down(0x5C) }; } catch { return null; }
+  }
+
+  impl = { supported: true, getForegroundApp, listApps, getForegroundHandle, focusWindow, getForegroundId, modifiersDown };
 } catch (err) {
   console.warn('[activeapp/win] unavailable:', err && err.message);
 }
