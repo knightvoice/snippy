@@ -171,12 +171,13 @@ to insert it. Snippy fills them in when the snippet fires:
 | `{date}` · `{time}` · `{datetime}` | current date / time / both |
 | `{date +3d}`, `{date -1mo}`, `{time +2h}` | date/time math: units `s m h d w mo y` (`m` = minutes, `mo` = months) |
 | `{clipboard}` | current clipboard contents |
+| `{random:yes\|no\|maybe}` | one of the options, picked at random each time (or put each option in quotes: `{random:"yes" "no" "of course"}`) |
 | `{uuid}` | a random ID |
 | `{counter}` | a per-snippet number that counts up by 1 each time you use that snippet (resets if you delete it) |
 | `{cursor}` | where the caret lands after expanding (plain-text snippets) |
 | `{field:Label}` · `{field:Label=default}` | a fill-in prompt (single line) |
 | `{area:Label}` | a fill-in prompt (multi-line box) |
-| `{choice:Title=Mr|Mrs|Ms}` | a dropdown in the fill-in form (first option is the default; `{choice:Yes|No}` without a label works too) |
+| `{choice:Title=Mr\|Mrs\|Ms}` | a dropdown in the fill-in form (first option is the default; `{choice:Yes\|No}` without a label works too) |
 | `{toggle:Label}…{/toggle}` | a checkbox in the fill-in form: the text between the tags is only included when it's ticked (`{toggle:Label=on}` ticks it by default) |
 | `{snippet:ABBR}` | another snippet, inserted in place |
 

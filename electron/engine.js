@@ -245,10 +245,24 @@ function applyDateOffset(d, mod) {
   }
 }
 
+// {random:yes|no|maybe} or {random:"yes" "no" "maybe"} -> one option, picked
+// at random each time the snippet fires. Quotes let an option contain a |.
+function randomOptions(body) {
+  const quoted = body.match(/"[^"]*"|“[^”]*”/g);
+  const opts = quoted ? quoted.map((q) => q.slice(1, -1)) : body.split('|');
+  return opts.map((o) => o.trim()).filter((o) => o.length);
+}
+function pickRandom(body) {
+  const opts = randomOptions(body);
+  if (!opts.length) return '';
+  return opts[crypto.randomInt(opts.length)];
+}
+
 // Substitute all value macros. ctx.counter() returns the next counter value.
 function applyMacros(raw, ctx) {
   if (!raw) return '';
-  let out = raw.replace(/\{(date|time|datetime)([^}]*)\}/gi, (m, kind, mod) => {
+  let out = raw.replace(/\{random:([^}]*)\}/gi, (m, body) => pickRandom(body));
+  out = out.replace(/\{(date|time|datetime)([^}]*)\}/gi, (m, kind, mod) => {
     const d = new Date();
     applyDateOffset(d, mod);
     const k = kind.toLowerCase();
@@ -744,6 +758,7 @@ module.exports.renderTemplate = renderTemplate;
 module.exports.parseFields = parseFields;
 module.exports.fillTemplate = fillTemplate;
 module.exports.adaptCase = adaptCase;
+module.exports.randomOptions = randomOptions;
 module.exports.htmlToText = htmlToText;
 module.exports.wrapHtml = wrapHtml;
 module.exports.richClipboard = richClipboard;

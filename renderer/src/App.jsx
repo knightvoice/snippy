@@ -898,7 +898,7 @@ export default function App() {
                 <div className={`editor-box${liveDraft.format === 'rich' ? ' rich' : ''}`}>
                   <div className="macro-bar" role="toolbar" aria-label="Insert macro">
                     <span className="macro-bar-label">Insert</span>
-                    {['{date}', '{time}', '{clipboard}', '{cursor}', '{field:Name}', '{area:Notes}', '{choice:Title=Mr|Ms}', '{tab}', '{enter}'].map((tok) => (
+                    {['{date}', '{time}', '{clipboard}', '{cursor}', '{field:Name}', '{area:Notes}', '{choice:Title=Mr|Ms}', '{random:yes|no|maybe}', '{tab}', '{enter}'].map((tok) => (
                       <button type="button" key={tok} className="macro-chip" title={`Insert ${tok} at the cursor`}
                               onMouseDown={(e) => e.preventDefault()} onClick={() => insertMacro(tok)}>{tok}</button>
                     ))}
@@ -1461,7 +1461,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.7'}</p>
+        <p className="dim small">Version {version || '0.1.8'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.
@@ -1602,6 +1602,7 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
       title: 'Dynamic values',
       rows: [
         ['{clipboard}', 'Pastes whatever is currently on your clipboard into the expansion.'],
+        ['{random:yes|no|maybe}', 'Picks one of the options at random each time the snippet fires. Separate options with |, or put each in quotes: {random:"yes" "no" "of course"}.'],
         ['{uuid}', 'A brand-new random ID (UUID) each time, e.g. for tickets or filenames.'],
         ['{counter}', 'A number that goes up by 1 each time you use this snippet. Every snippet keeps its own count (remembered between restarts); delete a snippet and a new one starts again at 1.']
       ]
