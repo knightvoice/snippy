@@ -10,6 +10,7 @@ const { autoUpdater } = require('electron-updater');
 // builds signed with a paid Apple Developer ID.
 const IS_MAC = process.platform === 'darwin';
 const macUpdate = IS_MAC ? require('./macupdate') : null;
+const macperms = IS_MAC ? require('./macperms') : null;
 let macDownloading = false;
 
 // Allow the renderer's expansion "beep" to play without a user gesture.
@@ -412,6 +413,57 @@ function createTray() {
   refreshTray();
 }
 
+function startEngine() {
+  try { engine.start(); } catch (err) { console.error('[engine] start failed:', err); }
+}
+
+// macOS: the keyboard hook may only start once Accessibility and Input
+// Monitoring are allowed. Starting it earlier can freeze Snippy on its first
+// launch, so until then we explain what to allow and check again every 2 s.
+let permTimer = null;
+function startEngineWhenAllowed() {
+  if (macperms.allGranted()) { startEngine(); return; }
+  console.log('[engine] waiting for macOS permissions:', JSON.stringify(macperms.status()));
+  macperms.prompt();
+  permTimer = setInterval(() => {
+    if (!macperms.allGranted()) return;
+    clearInterval(permTimer); permTimer = null;
+    console.log('[engine] macOS permissions granted, starting');
+    startEngine();
+  }, 2000);
+  setTimeout(showPermissionHelp, 1500);
+}
+
+function showPermissionHelp() {
+  if (!permTimer) return; // granted in the meantime
+  const s = macperms.status();
+  const missing = [!s.accessibility && 'Accessibility', !s.inputMonitoring && 'Input Monitoring'].filter(Boolean);
+  if (!missing.length) return;
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+  const opts = {
+    type: 'info',
+    title: 'Allow Snippy to use the keyboard',
+    message: 'Snippy needs permission before it can expand snippets',
+    detail: `Open System Settings ▸ Privacy & Security ▸ ${missing.join(' and ')}, and switch Snippy on`
+      + (missing.length > 1 ? ' in both lists' : '') + '.\n\nSnippy starts working by itself as soon as you allow it; there is no need to restart.',
+    buttons: [!s.accessibility ? 'Open Accessibility' : 'Open Input Monitoring', 'Later'],
+    defaultId: 0,
+    cancelId: 1
+  };
+  const box = parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
+  box.then(({ response }) => {
+    if (response !== 0) return;
+    macperms.openSettings(!s.accessibility ? 'accessibility' : 'input');
+    // After the first one is allowed, point at the second one too.
+    if (missing.length > 1) {
+      const wait = setInterval(() => {
+        if (!permTimer) { clearInterval(wait); return; }
+        if (macperms.status().accessibility) { clearInterval(wait); showPermissionHelp(); }
+      }, 2000);
+    }
+  }).catch(() => {});
+}
+
 // --- single instance ---
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -430,9 +482,10 @@ if (!app.requestSingleInstanceLock()) {
     engine.onFillIn = (payload) => { try { openFillIn(payload); } catch (e) { console.error('[fillin]', e); } };
     engine.onCounter = (counters) => { data.counters = counters; scheduleStatsSave(); };
     engine.initCounters(data.counters || {});
-    try { engine.start(); } catch (err) { console.error('[engine] start failed:', err); }
+    if (!IS_MAC) startEngine();
     createTray();
     createWindow({ show: !process.argv.includes('--hidden') });
+    if (IS_MAC) startEngineWhenAllowed();
     applyAll();
     setupUpdater();
     if (data.settings.autoUpdate) setTimeout(() => checkForUpdates(), 4000);

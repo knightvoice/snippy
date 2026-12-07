@@ -67,9 +67,11 @@ xattr -cr /Applications/Snippy.app
 | Privacy & Security ▸ **Input Monitoring** ▸ turn on **Snippy** | Security & Privacy ▸ **Privacy** tab ▸ **Input Monitoring** ▸ tick **Snippy** |
 
 If Snippy isn't in a list, click **+**, choose Snippy in Applications and click **Open**.
+Until both are on, Snippy shows a short message with a button that opens the right settings page.
 
-**4. Restart Snippy.** Quit it (Snippy's menu-bar icon ▸ **Quit**, or **⌘Q**) and open it again.
-macOS only applies the new permissions after a restart.
+**4. Wait a moment.** Snippy checks every couple of seconds and starts expanding by itself once
+both permissions are on. If it still doesn't expand after that, quit it (Snippy's menu-bar icon
+▸ **Quit**, or **⌘Q**) and open it again.
 
 **5. Try it** in another app such as TextEdit or Notes. Snippets never expand inside Snippy's own
 window, so you can type abbreviations while editing; use the **Test** button there instead.
