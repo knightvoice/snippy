@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, MenuItem, ipcMain, nativeImage, shell, dialog, globalShortcut, clipboard, net } = require('electron');
+const { app, BrowserWindow, Tray, Menu, MenuItem, ipcMain, nativeImage, shell, dialog, globalShortcut, clipboard, net, session } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const store = require('./store');
@@ -122,7 +122,12 @@ function bumpStats(id, savedChars) {
 }
 function scheduleStatsSave() {
   clearTimeout(statsSaveTimer);
-  statsSaveTimer = setTimeout(() => { try { store.save(data); } catch {} notifyRenderer(); }, 1200);
+  statsSaveTimer = setTimeout(() => { try { store.save(data); } catch {} notifyStats(); }, 1200);
+}
+// Only the numbers changed: send just those. Sending the whole library here
+// could overwrite an edit the window saved a moment earlier.
+function notifyStats() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('stats-changed', data.stats || store.emptyStats());
 }
 // Write any pending stats to disk right now. Called before the app quits or
 // installs an update so expansion counts recorded this session are never lost.
@@ -142,25 +147,36 @@ function findSnippet(id) {
 
 // Put text on the clipboard, re-activate the window the user was typing in,
 // then paste. Used by both fill-in forms and the quick-search popup.
-async function injectToTarget(handle, text, caretLeft, html) {
+async function injectToTarget(handle, text, caretLeft, html, actions) {
   if (!injector.supported) return;
-  const prev = clipboard.readText();
-  if (handle && activeapp.focusWindow) { try { activeapp.focusWindow(handle); } catch {} }
-  await delay(140); // let the OS settle focus on the target window
+  await returnFocus(handle);
   // Automation snippet (key presses / pauses): run it step by step instead.
-  if (!html && engine.hasActions(text)) { await engine.runSequence(0, text); return; }
+  if (!html && actions) { await engine.runSequence(0, actions); return; }
+  const prev = clipsave.snapshot();
   // Stage the clipboard after focusing, so rich output can adapt to the target app.
   cliphistory.quiet(1500); // Snippy's own clipboard use isn't history
   if (html) engine.writeRichClipboard(html, text, engine.clipboardOwner);
   else clipboard.writeText(text);
   await delay(30);
-  engine.suppressEvents(injector.pasteEventCount(0, caretLeft));
-  injector.pasteExpansion(0, caretLeft);
-  setTimeout(() => { try { cliphistory.quiet(1500); clipboard.writeText(prev); } catch {} }, 300);
+  const n = injector.pasteEventCount(0, caretLeft);
+  engine.suppressEvents(n);
+  engine.injected(n, injector.pasteExpansion(0, caretLeft));
+  setTimeout(() => { try { cliphistory.quiet(1500); clipsave.restore(prev, engine.clipboardOwner); } catch {} }, 300);
+}
+
+// Hand focus back to the window the user was typing in before a popup took it.
+// Windows: re-activate the captured window. macOS has no window handle to go
+// back to, so Snippy hides itself, which makes macOS re-activate the app that
+// was in front before it.
+async function returnFocus(handle) {
+  if (handle && activeapp.focusWindow) { try { activeapp.focusWindow(handle); } catch {} }
+  else if (IS_MAC) { try { app.hide(); } catch {} }
+  await delay(IS_MAC ? 250 : 140); // let the OS settle focus on the target window
 }
 
 // --- clipboard history ---
 const cliphistory = require('./cliphistory');
+const clipsave = require('./clipsave');
 let clipsWindow = null;
 let clipsTarget = null;
 let clipsArmed = false;
@@ -173,6 +189,7 @@ function applyClipHistory() {
 }
 
 function openClips() {
+  if (clipsWindow && !clipsWindow.isDestroyed() && clipsWindow.isVisible()) { clipsWindow.focus(); return; } // see openSearch
   let handle = null;
   try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
   clipsTarget = handle;
@@ -195,12 +212,12 @@ ipcMain.handle('paste-clip', async (_e, id) => {
   hidePopup(clipsWindow);
   const it = cliphistory.get(id);
   if (!it || !injector.supported) return false;
-  if (t && activeapp.focusWindow) { try { activeapp.focusWindow(t); } catch {} }
-  await delay(140);
+  await returnFocus(t);
   cliphistory.writeItem(it);
   await delay(30);
-  engine.suppressEvents(injector.pasteEventCount(0, 0));
-  injector.pasteExpansion(0, 0);
+  const n = injector.pasteEventCount(0, 0);
+  engine.suppressEvents(n);
+  engine.injected(n, injector.pasteExpansion(0, 0));
   return true;
 });
 ipcMain.handle('remove-clip', (_e, id) => { cliphistory.remove(id); return cliphistory.list(); });
@@ -238,15 +255,22 @@ app.on('web-contents-created', (_e, contents) => {
 });
 
 // --- apply settings-derived side effects (engine, hotkeys, spellcheck, tray) ---
+// The editor auto-saves while you type, so this runs often. Hotkeys, the login
+// item (a registry write on Windows), spellcheck and the tray menu are only
+// redone when one of their own settings changed.
+let appliedSettings = {};
 function applyAll() {
   engine.setGroups(data.groups);
   engine.setSettings(data.settings);
-  console.log(`[data] groups=${data.groups.length} abbrevs=${engine.byAbbrev.size} enabled=${data.settings.enabled}`);
-  registerHotkeys();
-  applyClipHistory();
-  applySpellcheck();
-  applyLoginItem();
-  refreshTray();
+  const s = data.settings;
+  const changed = (...keys) => keys.some((k) => appliedSettings[k] !== s[k]);
+  if (changed('hotkeyEnable', 'hotkeyDisable', 'hotkeyToggle', 'hotkeySearch', 'hotkeyClipboard', 'clipHistory')) registerHotkeys();
+  if (changed('clipHistory')) applyClipHistory();
+  if (changed('spellcheck')) applySpellcheck();
+  if (changed('launchAtLogin', 'startHidden')) applyLoginItem();
+  if (changed('enabled', 'clipHistory')) refreshTray();
+  if (changed('enabled')) console.log(`[data] groups=${data.groups.length} abbrevs=${engine.byAbbrev.size} enabled=${s.enabled}`);
+  appliedSettings = { ...s };
 }
 
 // Register/unregister Snippy as a login item. When "start hidden" is on, the
@@ -300,7 +324,7 @@ function createWindow(opts) {
     title: 'Snippy', icon: ICON_PATH, backgroundColor: '#101216',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true, nodeIntegration: false, spellcheck: true
+      contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true
     }
   });
   mainWindow.setMenuBarVisibility(false);
@@ -342,12 +366,21 @@ function createPopup(hash, width, height) {
     alwaysOnTop: true, skipTaskbar: true, backgroundColor: '#101216',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true, nodeIntegration: false, spellcheck: true
+      contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true
     }
   });
   win.setMenuBarVisibility(false);
   win.loadFile(INDEX_HTML, { hash });
-  win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } });
+  // Closed by the OS (Alt+F4, Cmd+W) rather than Esc / Cancel: treat it as a
+  // cancel, so expansion is un-paused and nothing pending is left behind.
+  win.on('close', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    if (win === fillWindow) pendingFill = null;
+    if (win === searchWindow) { searchTarget = null; searchArmed = false; }
+    if (win === clipsWindow) { clipsTarget = null; clipsArmed = false; }
+    hidePopup(win);
+  });
   return win;
 }
 
@@ -376,6 +409,9 @@ function openFillIn(payload) {
 
 let searchArmed = false;
 function openSearch() {
+  // Hotkey pressed again while it's open: keep the app the user was in as the
+  // target (re-capturing now would point at this popup itself).
+  if (searchWindow && !searchWindow.isDestroyed() && searchWindow.isVisible()) { searchWindow.focus(); return; }
   let handle = null;
   try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
   searchTarget = handle;
@@ -397,11 +433,19 @@ function buildTrayMenu() {
     { label: 'Snippy', enabled: false },
     { type: 'separator' },
     { label: 'Open Snippet Manager', click: createWindow },
+    { label: 'Preferences…', click: openPreferences },
     { label: 'Expansion enabled', type: 'checkbox', checked: data.settings.enabled, click: (i) => setEnabled(i.checked) },
     { label: 'Clipboard history', enabled: data.settings.clipHistory !== false, click: () => openClips() },
     { type: 'separator' },
     { label: 'Quit Snippy', click: () => { quitting = true; app.quit(); } }
   ]);
+}
+// Show the main window with the Preferences dialog open.
+function openPreferences() {
+  createWindow();
+  const send = () => mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send('open-preferences');
+  if (mainWindow && mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', () => setTimeout(send, 300));
+  else send();
 }
 function refreshTray() { if (tray) tray.setContextMenu(buildTrayMenu()); }
 function createTray() {
@@ -470,6 +514,9 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on('second-instance', createWindow);
   app.whenReady().then(() => {
+    // Snippy's pages never need the camera, microphone, location, notifications
+    // or any other browser permission: refuse them all.
+    try { session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false)); } catch {}
     data = store.load();
     engine.onExpand = (info) => {
       bumpStats(info.id, info.savedChars);
@@ -537,16 +584,29 @@ ipcMain.handle('read-clipboard-image', () => {
 
 // Download a web image (e.g. a GIF copied from a website) so the snippet keeps
 // its own copy instead of depending on that site. Images only, 8 MB max.
+const MAX_FETCH_IMAGE = 8 * 1024 * 1024;
 ipcMain.handle('fetch-image', async (_e, url) => {
   try {
     if (!/^https:\/\//i.test(String(url))) return null;
     const res = await net.fetch(url);
-    if (!res.ok) return null;
+    if (!res.ok || !res.body) return null;
+    if (res.url && !/^https:\/\//i.test(res.url)) return null; // redirected off https
     const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (!/^image\/(png|jpe?g|gif|webp|bmp)$/.test(type)) return null;
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > 8 * 1024 * 1024) return null;
-    return `data:${type};base64,${buf.toString('base64')}`;
+    if (Number(res.headers.get('content-length')) > MAX_FETCH_IMAGE) return null;
+    // Read it in pieces and stop as soon as it's too big, rather than
+    // downloading a huge file into memory first.
+    const reader = res.body.getReader();
+    const parts = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_FETCH_IMAGE) { try { reader.cancel(); } catch {} return null; }
+      parts.push(Buffer.from(value));
+    }
+    return `data:${type};base64,${Buffer.concat(parts).toString('base64')}`;
   } catch { return null; }
 });
 
@@ -584,10 +644,10 @@ ipcMain.handle('submit-fillin', async (_e, values) => {
   const p = pendingFill; pendingFill = null;
   hidePopup(fillWindow);
   if (!p) return false;
-  const { text, caretLeft, html } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id, p.rich);
-  await injectToTarget(p.handle, text, caretLeft, html);
+  const { text, caretLeft, html, actions } = engine.composeFill(p.template, values || {}, p.snippet && p.snippet.id, p.rich);
+  await injectToTarget(p.handle, text, caretLeft, html, actions);
   const abbrevLen = (p.snippet.abbreviation || '').length;
-  bumpStats(p.snippet.id, Math.max(0, engine.stripActions(text).length - abbrevLen));
+  bumpStats(p.snippet.id, Math.max(0, text.length - abbrevLen));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('expanded', {
       abbreviation: p.snippet.abbreviation, label: p.snippet.label, id: p.snippet.id,
@@ -606,9 +666,17 @@ ipcMain.handle('insert-snippet', async (_e, snippetId) => {
   const found = findSnippet(snippetId);
   if (!found) return false;
   const src = engine.source(found.snip);
-  const { text, caretLeft, html } = engine.composeFill(src.raw, {}, found.snip.id, src.rich); // fields -> defaults
-  await injectToTarget(t, text, caretLeft, html);
-  bumpStats(snippetId, Math.max(0, engine.stripActions(text).length - (found.snip.abbreviation || '').length));
+  // A snippet with fill-in fields opens its form, just like typing its abbreviation.
+  const fields = engine.parseFields(src.raw);
+  if (fields.length) {
+    const s = found.snip;
+    openFillIn({ handle: t, template: src.raw, rich: src.rich, fields, method: engine.method,
+      snippet: { id: s.id, label: s.label, abbreviation: s.abbreviation }, gid: found.gid });
+    return true;
+  }
+  const { text, caretLeft, html, actions } = engine.composeFill(src.raw, {}, found.snip.id, src.rich);
+  await injectToTarget(t, text, caretLeft, html, actions);
+  bumpStats(snippetId, Math.max(0, text.length - (found.snip.abbreviation || '').length));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('expanded', {
       abbreviation: found.snip.abbreviation, label: found.snip.label, id: snippetId,

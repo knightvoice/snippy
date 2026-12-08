@@ -122,7 +122,7 @@ try {
     const src = makeSource();
     for (let i = 0; i < times; i++) postKey(src, KEYS[c.key], flags);
     if (src) CFRelease(src);
-    return times;
+    return 2 * times; // events posted, same count as keyEventCount
   }
 
   impl = { supported: true, typeExpansion, pasteExpansion, eventCount, pasteEventCount, pressKeys, keyEventCount, isValidKey };

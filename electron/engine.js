@@ -13,7 +13,16 @@ const injector = require('./injector');
 const activeapp = require('./activeapp');
 const filedrop = require('./filedrop');
 const cliphistory = require('./cliphistory');
+const clipsave = require('./clipsave');
 const quietClip = () => cliphistory.quiet(1500); // Snippy's own clipboard use isn't history
+
+// Text that comes from outside the snippet (the clipboard, what was typed into a
+// fill-in field) must stay literal: a "{enter}" or "{key:ctrl+w}" in it is just
+// text, not a key press or macro. Its braces are swapped for private-use
+// characters while macros are processed and swapped back right before output.
+const LB = '', RB = '';
+const literal = (s) => String(s == null ? '' : s).replace(/\{/g, LB).replace(/\}/g, RB);
+const unliteral = (s) => String(s == null ? '' : s).replace(//g, '{').replace(//g, '}');
 
 // Expansions at/over this length (or containing a newline) are inserted
 // atomically via the clipboard instead of typed key-by-key, so they appear in
@@ -137,13 +146,13 @@ function fillTemplate(template, values, rich) {
   });
   out = out.replace(CHOICE_RE, (m, body) => {
     const c = parseChoice(body);
-    const v = has(c.key) && values[c.key] != null && values[c.key] !== '' ? String(values[c.key]) : (c.options[0] || '');
+    const v = has(c.key) && values[c.key] != null && values[c.key] !== '' ? literal(values[c.key]) : (c.options[0] || '');
     return rich ? textToHtml(v) : v;
   });
   return out.replace(FIELD_RE, (m, type, label, def) => {
     const key = (label || '').trim();
     const v = has(key) ? values[key] : undefined;
-    const val = (v != null && v !== '') ? v : (def != null ? def : '');
+    const val = (v != null && v !== '') ? literal(v) : (def != null ? def : '');
     return rich ? textToHtml(val) : val;
   });
 }
@@ -166,7 +175,7 @@ function hasActions(text) { ACTION_RE.lastIndex = 0; return ACTION_RE.test(text 
 // A {key:…} the injector doesn't understand stays as literal text, so the mistake is visible.
 function splitActions(text) {
   const steps = [];
-  const pushText = (t) => { if (!t) return; const last = steps[steps.length - 1]; if (last && last.type === 'text') last.text += t; else steps.push({ type: 'text', text: t }); };
+  const pushText = (t) => { t = unliteral(t); if (!t) return; const last = steps[steps.length - 1]; if (last && last.type === 'text') last.text += t; else steps.push({ type: 'text', text: t }); };
   let i = 0, m;
   ACTION_RE.lastIndex = 0;
   while ((m = ACTION_RE.exec(text || ''))) {
@@ -182,7 +191,7 @@ function splitActions(text) {
   return steps;
 }
 // Text with the automation macros removed (for stats and plain-text copies).
-function stripActions(text) { return String(text || '').replace(ACTION_RE, ''); }
+function stripActions(text) { return unliteral(String(text || '').replace(ACTION_RE, '')); }
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ------------------------------------------------------------------
@@ -274,7 +283,7 @@ function applyMacros(raw, ctx) {
     try { return crypto.randomUUID(); } catch { return ''; }
   });
   out = out.replace(/\{counter\}/gi, () => String(ctx && ctx.counter ? ctx.counter() : 0));
-  try { out = out.replace(/\{clipboard\}/gi, () => (ctx && ctx.rich ? textToHtml(clipboard.readText()) : clipboard.readText())); } catch {}
+  try { out = out.replace(/\{clipboard\}/gi, () => { const t = literal(clipboard.readText()); return ctx && ctx.rich ? textToHtml(t) : t; }); } catch {}
   return out;
 }
 
@@ -387,6 +396,14 @@ class Engine {
       }
     };
     visit('');
+    // Index by last character: a keystroke only has to check the triggers that
+    // end in the character just typed, not the whole library.
+    this.byLast = new Map();
+    for (const [key, rec] of this.byAbbrev) {
+      const last = key[key.length - 1];
+      if (!this.byLast.has(last)) this.byLast.set(last, []);
+      this.byLast.get(last).push([key, rec]);
+    }
     // For {snippet:ABBR}: every snippet by abbreviation, enabled ones first, so a
     // disabled group can still hold reusable building blocks.
     this.allByAbbrev = new Map();
@@ -431,9 +448,13 @@ class Engine {
   // Apply macros + cursor for a finished template (used by the fill-in flow).
   // snipId ties any {counter} to the snippet that fired.
   render(raw, snipId, rich) { return renderTemplate(raw, { rich, counter: () => this._nextCounter(snipId) }); }
+  // Returns { text, caretLeft, html? , actions? }: `actions` is set (the raw
+  // sequence for runSequence) when the result presses keys or pauses.
   composeFill(template, values, snipId, rich) {
     const out = this.render(fillTemplate(template, values, rich), snipId, rich);
-    return rich ? { text: htmlToText(out.text), html: out.text, caretLeft: 0 } : out;
+    if (rich) { const html = unliteral(out.text); return { text: htmlToText(html), html, caretLeft: 0 }; }
+    if (hasActions(out.text)) return { text: stripActions(out.text), caretLeft: 0, actions: out.text };
+    return { text: unliteral(out.text), caretLeft: out.caretLeft };
   }
   parseFields(raw) { return parseFields(raw); }
 
@@ -458,8 +479,8 @@ class Engine {
     const filled = fillTemplate(raw, values, rich);
     const next = (this.counters[snip.id] || 0) + 1;
     const out = renderTemplate(filled, { rich, counter: () => next });
-    if (rich) return { rich: true, html: out.text, text: htmlToText(out.text) };
-    const t = out.text;
+    if (rich) { const html = unliteral(out.text); return { rich: true, html, text: htmlToText(html) }; }
+    const t = unliteral(out.text);
     const pos = t.length - out.caretLeft;
     return { rich: false, text: t, cursorAt: /\{cursor\}/i.test(filled) ? pos : -1 };
   }
@@ -470,52 +491,66 @@ class Engine {
   // isn't matched while it runs.
   async runSequence(backspaces, text) {
     const steps = splitActions(text);
-    const prev = clipboard.readText();
-    let usedClipboard = false;
+    let prev = null; // what was on the clipboard, saved the first time we borrow it
     this.busy = true;
     try {
       if (backspaces) {
-        this.suppress += injector.eventCount(backspaces, '');
+        const n = injector.eventCount(backspaces, '');
+        this.suppress += n;
         this._armSuppress();
-        injector.typeExpansion(backspaces, '');
+        this.injected(n, injector.typeExpansion(backspaces, ''));
         await delay(25);
       }
       for (const st of steps) {
         if (st.type === 'wait') { await delay(st.ms); continue; }
         if (st.type === 'key') {
-          this.suppress += injector.keyEventCount(st.combo, st.times);
+          const n = injector.keyEventCount(st.combo, st.times);
+          this.suppress += n;
           this._armSuppress();
-          injector.pressKeys(st.combo, st.times);
+          this.injected(n, injector.pressKeys(st.combo, st.times));
           await delay(60); // let the app react (move focus, open a menu…)
           continue;
         }
         const t = st.text;
         if (!t) continue;
         if (this.method === 'paste' || t.length >= SMOOTH_PASTE_THRESHOLD || /\n/.test(t)) {
+          if (!prev) prev = clipsave.snapshot();
           quietClip(), clipboard.writeText(t);
-          usedClipboard = true;
           await delay(30);
-          this.suppress += injector.pasteEventCount(0, 0);
+          const n = injector.pasteEventCount(0, 0);
+          this.suppress += n;
           this._armSuppress();
-          injector.pasteExpansion(0, 0);
+          this.injected(n, injector.pasteExpansion(0, 0));
           await delay(90); // the paste has to land before the next key press
         } else {
-          this.suppress += injector.eventCount(0, t, 0);
+          const n = injector.eventCount(0, t, 0);
+          this.suppress += n;
           this._armSuppress();
-          injector.typeExpansion(0, t, 0);
+          this.injected(n, injector.typeExpansion(0, t, 0));
           await delay(25);
         }
       }
     } finally {
       this.busy = false;
       this.buffer = '';
-      if (usedClipboard) setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 300);
+      if (prev) this._restoreClipboard(prev, 300);
     }
+  }
+
+  // Put back what was on the clipboard before Snippy borrowed it.
+  _restoreClipboard(prev, ms) {
+    setTimeout(() => { try { quietClip(), clipsave.restore(prev, this.clipboardOwner); } catch {} }, ms);
   }
 
   // Let main add to the suppression counter for keystrokes it injects itself
   // (fill-in / quick-search paste happen from the main process).
   suppressEvents(n) { this.suppress += n; this._armSuppress(); }
+  // After injecting: Windows reports how many events it really sent. Events it
+  // refused never reach the hook, so stop waiting for them; otherwise the
+  // user's own next keystrokes would be swallowed in their place.
+  injected(expected, sent) {
+    if (typeof sent === 'number' && sent < expected) this.suppress = Math.max(0, this.suppress - (expected - sent));
+  }
   _armSuppress() {
     clearTimeout(this.suppressTimer);
     this.suppressTimer = setTimeout(() => { this.suppress = 0; }, 1500);
@@ -523,10 +558,13 @@ class Engine {
 
   // Is the current foreground app one we should expand in?
   _appAllowed() {
-    if (this.testMode) return true; // in-app test page: always expand
-    // Never expand inside Snippy's own windows (editor, preferences, popups):
-    // typing an abbreviation into the snippet editor must stay literal text.
-    try { if (this.isOwnAppFocused && this.isOwnAppFocused()) return false; } catch {}
+    // Inside Snippy's own windows (editor, preferences, popups) only the Test
+    // page expands: typing an abbreviation into the snippet editor must stay
+    // literal text. Everywhere else the normal app rules apply, even if the
+    // Test page was left open when the window went to the tray.
+    let own = false;
+    try { own = !!(this.isOwnAppFocused && this.isOwnAppFocused()); } catch {}
+    if (own) return this.testMode;
     if (this.appScope === 'all' || !this.appList || this.appList.length === 0) return true;
     if (!activeapp.supported) return true; // fail open if we can't detect
     const fg = activeapp.getForegroundApp();
@@ -586,10 +624,12 @@ class Engine {
   _tryMatch() {
     if (this.byAbbrev.size === 0) return;
     const lower = this.buffer.toLowerCase();
+    const candidates = this.byLast && this.byLast.get(lower[lower.length - 1]);
+    if (!candidates) return;
     // Find the longest abbreviation that is a suffix of the buffer AND is
     // anchored at a word boundary (start of buffer or a non-word char before).
     let best = null;
-    for (const [key, rec] of this.byAbbrev) {
+    for (const [key, rec] of candidates) {
       if (!lower.endsWith(key)) continue;
       const typed = this.buffer.slice(this.buffer.length - key.length); // original case
       // When smart-case is off, require an exact-case match.
@@ -617,9 +657,10 @@ class Engine {
     // focus), capture that window, and hand off to the UI to collect values.
     const fields = parseFields(raw);
     if (fields.length && this.onFillIn) {
-      this.suppress += injector.eventCount(backspaces, '');
-      injector.typeExpansion(backspaces, '');
+      const n = injector.eventCount(backspaces, '');
+      this.suppress += n;
       this._armSuppress();
+      this.injected(n, injector.typeExpansion(backspaces, ''));
       let handle = null;
       try { handle = activeapp.getForegroundHandle ? activeapp.getForegroundHandle() : null; } catch {}
       console.log(`[engine] fill-in "${typed}" (${fields.length} field${fields.length === 1 ? '' : 's'})`);
@@ -630,15 +671,16 @@ class Engine {
     let { text, caretLeft } = this.render(raw, snip.id, rich);
     if (rich) {
       // Rich text always goes in through the clipboard as HTML (+ a plain copy).
-      const html = text;
+      const html = unliteral(text);
       text = htmlToText(html);
-      const prev = clipboard.readText();
+      const prev = clipsave.snapshot();
       writeRichClipboard(html, text, this.clipboardOwner);
       setTimeout(() => {
-        this.suppress += injector.pasteEventCount(backspaces, 0);
+        const n = injector.pasteEventCount(backspaces, 0);
+        this.suppress += n;
         this._armSuppress();
-        injector.pasteExpansion(backspaces, 0);
-        setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 400);
+        this.injected(n, injector.pasteExpansion(backspaces, 0));
+        this._restoreClipboard(prev, 400);
       }, INJECT_DELAY_MS);
       console.log(`[engine] expanded "${typed}" -> rich (${html.length} bytes html)`);
       const info = { ...this.lastExpansion, chars: text.length, savedChars: Math.max(0, text.length - backspaces) };
@@ -656,6 +698,7 @@ class Engine {
       if (this.onExpand) { try { this.onExpand(info); } catch {} }
       return;
     }
+    text = unliteral(text);
 
     const usePaste = this.method === 'paste'
       || text.length >= SMOOTH_PASTE_THRESHOLD
@@ -666,19 +709,21 @@ class Engine {
     // the real triggering key's keyup (which arrives during the delay) is not
     // miscounted against our own injected events.
     if (usePaste && injector.pasteExpansion) {
-      const prev = clipboard.readText();
+      const prev = clipsave.snapshot();
       quietClip(), clipboard.writeText(text); // stage it now so the clipboard has time to settle
       setTimeout(() => {
-        this.suppress += injector.pasteEventCount(backspaces, caretLeft);
+        const n = injector.pasteEventCount(backspaces, caretLeft);
+        this.suppress += n;
         this._armSuppress();
-        injector.pasteExpansion(backspaces, caretLeft);
-        setTimeout(() => { try { quietClip(), clipboard.writeText(prev); } catch {} }, 300);
+        this.injected(n, injector.pasteExpansion(backspaces, caretLeft));
+        this._restoreClipboard(prev, 300);
       }, INJECT_DELAY_MS);
     } else {
       setTimeout(() => {
-        this.suppress += injector.eventCount(backspaces, text, caretLeft);
+        const n = injector.eventCount(backspaces, text, caretLeft);
+        this.suppress += n;
         this._armSuppress();
-        injector.typeExpansion(backspaces, text, caretLeft);
+        this.injected(n, injector.typeExpansion(backspaces, text, caretLeft));
       }, INJECT_DELAY_MS);
     }
 
@@ -750,7 +795,7 @@ function writeRichClipboard(html, text, hwnd) {
 }
 
 // Backwards-compatible helper (macros only, no counter side effects).
-function renderExpansion(raw) { return renderTemplate(raw, { counter: () => 0 }).text; }
+function renderExpansion(raw) { return unliteral(renderTemplate(raw, { counter: () => 0 }).text); }
 
 module.exports = new Engine();
 module.exports.renderExpansion = renderExpansion;

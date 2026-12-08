@@ -95,6 +95,7 @@ export default function App() {
   const lastEditKey = useRef(null);
   const lastPushLen = useRef(0);
   const skipAutosave = useRef(false);
+  const pendingDraft = useRef(null); // edits waiting for the auto-save timer
 
   const newFromTextRef = useRef(null);
   const settings = data.settings || {};
@@ -123,7 +124,11 @@ export default function App() {
     });
     // Clipboard history ▸ "Make a snippet from this"
     const offClip = window.api.onNewSnippetFromText && window.api.onNewSnippetFromText((t) => newFromTextRef.current && newFromTextRef.current(t));
-    return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); offClip && offClip(); };
+    // Tray menu ▸ Preferences…
+    const offPrefs = window.api.onOpenPreferences && window.api.onOpenPreferences(() => setShowPrefs(true));
+    // Usage numbers after an expansion: only the stats change, the library stays as it is here.
+    const offStats = window.api.onStatsChanged && window.api.onStatsChanged((stats) => setData((d) => ({ ...d, stats: stats || {} })));
+    return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); offClip && offClip(); offPrefs && offPrefs(); offStats && offStats(); };
   }, []);
 
   // keep the resizable sidebar width in sync with the saved setting
@@ -148,6 +153,7 @@ export default function App() {
 
   // Persist: update local state and push to main.
   const commit = useCallback((next) => {
+    dataRef.current = next; // so a save that runs before the next render builds on this
     setData(next);
     window.api.saveData(next);
   }, []);
@@ -391,13 +397,19 @@ export default function App() {
     showToast(count > 1 ? `${count} snippets added` : 'Snippet added');
   }
 
-  // Persist the current draft into its group (used by auto-save).
+  // Persist a draft into whichever group holds that snippet now (used by
+  // auto-save). Works on the latest library, not the one from when the timer
+  // was set, so a change made in the meantime (a group toggled, a snippet
+  // added) is kept. A snippet deleted in the meantime is left deleted.
   function writeDraft(d) {
-    if (!d || !selectedSnippet) return;
-    const gid = selectedSnippet.group.id;
+    if (!d) return;
+    const cur = dataRef.current;
+    const curGroups = cur.groups || [];
+    const g = curGroups.find((x) => (x.snippets || []).some((s) => s.id === d.id));
+    if (!g) return;
     const updated = { ...d, updatedAt: Date.now() };
-    commit({ ...data, groups: groups.map((g) => (g.id === gid
-      ? { ...g, snippets: g.snippets.map((s) => (s.id === updated.id ? updated : s)) } : g)) });
+    commit({ ...cur, groups: curGroups.map((x) => (x.id === g.id
+      ? { ...x, snippets: x.snippets.map((s) => (s.id === updated.id ? updated : s)) } : x)) });
     setSaveState('saved');
     clearTimeout(savedTimer.current);
     savedTimer.current = setTimeout(() => setSaveState('idle'), 1200);
@@ -419,7 +431,9 @@ export default function App() {
     const from = groups.find((g) => (g.snippets || []).some((s) => s.id === snipId));
     const to = groups.find((g) => g.id === toGid);
     if (!from || !to || from.id === to.id) return;
-    clearTimeout(saveTimer.current); // fold any unsaved edits into the move itself
+    // The moved snippet's unsaved edits are folded into the move itself. Edits
+    // to a different open snippet keep their own pending save.
+    if (draft && draft.id === snipId) { clearTimeout(saveTimer.current); pendingDraft.current = null; }
     recordDiscrete();
     let snip = from.snippets.find((s) => s.id === snipId);
     if (draft && draft.id === snipId) snip = { ...snip, ...draft, updatedAt: Date.now() };
@@ -449,6 +463,7 @@ export default function App() {
   }
   function restoreSnapshot(snap, msg) {
     clearTimeout(saveTimer.current);
+    pendingDraft.current = null;          // the restored state replaces unsaved edits
     skipAutosave.current = true;          // the restore itself isn't a new edit
     lastEditAt.current = null; lastEditKey.current = null;
     setData(snap.data);
@@ -470,7 +485,7 @@ export default function App() {
     if (!selectedSnippet) return;
     recordDiscrete();
     const gid = selectedSnippet.group.id;
-    const src = selectedSnippet.snippet;
+    const src = liveDraft || selectedSnippet.snippet; // include edits not auto-saved yet
     const now = Date.now();
     const copy = { ...src, id: localId(), label: src.label ? src.label + ' copy' : '', createdAt: now, updatedAt: now };
     const g = groups.find((x) => x.id === gid);
@@ -561,15 +576,25 @@ export default function App() {
 
   // auto-save: debounce writes whenever the draft diverges from what's stored
   useEffect(() => {
-    if (skipAutosave.current) { skipAutosave.current = false; return; } // restore, not an edit
-    if (!draft || !selectedSnippet) return;
+    if (skipAutosave.current) { skipAutosave.current = false; pendingDraft.current = null; return; } // restore, not an edit
+    if (!draft || !selectedSnippet) { pendingDraft.current = null; return; }
     const s = selectedSnippet.snippet;
     if (draft.abbreviation === s.abbreviation && draft.expansion === s.expansion && draft.label === s.label
-        && (draft.format || 'plain') === (s.format || 'plain') && (draft.html || '') === (s.html || '')) return;
+        && (draft.format || 'plain') === (s.format || 'plain') && (draft.html || '') === (s.html || '')) { pendingDraft.current = null; return; }
     setSaveState('saving');
+    pendingDraft.current = draft;
     clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => writeDraft(draft), 450);
-    return () => clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      const d = pendingDraft.current; pendingDraft.current = null;
+      if (d) writeDraft(d);
+    }, 450);
+    return () => {
+      clearTimeout(saveTimer.current);
+      // Another snippet was opened (or this one closed) before the timer fired:
+      // save the last edits now instead of dropping them.
+      const d = pendingDraft.current;
+      if (d && (!draftRef.current || draftRef.current.id !== d.id)) { pendingDraft.current = null; writeDraft(d); }
+    };
   }, [draft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // opening splash: logo fades in centered, then the overlay fades away.

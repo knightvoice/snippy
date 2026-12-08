@@ -17,7 +17,10 @@ if (process.platform === 'win32') {
       GlobalLock: kernel32.func('void * __stdcall GlobalLock(void *hMem)'),
       GlobalUnlock: kernel32.func('bool __stdcall GlobalUnlock(void *hMem)'),
       GlobalFree: kernel32.func('void * __stdcall GlobalFree(void *hMem)'),
-      RtlMoveMemory: kernel32.func('void __stdcall RtlMoveMemory(void *dst, const uint8 *src, size_t len)')
+      RtlMoveMemory: kernel32.func('void __stdcall RtlMoveMemory(void *dst, const uint8 *src, size_t len)'),
+      GetClipboardData: user32.func('void * __stdcall GetClipboardData(uint32 uFormat)'),
+      IsClipboardFormatAvailable: user32.func('bool __stdcall IsClipboardFormatAvailable(uint32 format)'),
+      DragQueryFileW: koffi.load('shell32.dll').func('uint32 __stdcall DragQueryFileW(void *hDrop, uint32 iFile, _Out_ uint16 *lpszFile, uint32 cch)')
     };
   } catch (e) {
     console.warn('[filedrop] unavailable:', e.message);
@@ -64,4 +67,28 @@ function writeFiles(paths, hwnd) {
   }
 }
 
-module.exports = { supported: !!api, writeFiles };
+// The files currently on the clipboard (copied in Explorer), or null.
+function readFiles() {
+  if (!api || !api.IsClipboardFormatAvailable(CF_HDROP)) return null;
+  let opened = false;
+  for (let i = 0; i < 5 && !opened; i++) opened = api.OpenClipboard(0);
+  if (!opened) return null;
+  try {
+    const h = api.GetClipboardData(CF_HDROP);
+    if (!h) return null;
+    const n = api.DragQueryFileW(h, 0xFFFFFFFF, null, 0);
+    const paths = [];
+    for (let i = 0; i < n; i++) {
+      const len = api.DragQueryFileW(h, i, null, 0);
+      if (!len) continue;
+      const buf = new Uint16Array(len + 1);
+      api.DragQueryFileW(h, i, buf, len + 1);
+      paths.push(String.fromCharCode(...buf.subarray(0, len)));
+    }
+    return paths.length ? paths : null;
+  } finally {
+    api.CloseClipboard();
+  }
+}
+
+module.exports = { supported: !!api, writeFiles, readFiles };

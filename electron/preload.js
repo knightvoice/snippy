@@ -55,6 +55,16 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('new-snippet-from-text', h);
     return () => ipcRenderer.removeListener('new-snippet-from-text', h);
   },
+  onStatsChanged: (cb) => {
+    const h = (_e, s) => cb(s);
+    ipcRenderer.on('stats-changed', h);
+    return () => ipcRenderer.removeListener('stats-changed', h);
+  },
+  onOpenPreferences: (cb) => {
+    const h = () => cb();
+    ipcRenderer.on('open-preferences', h);
+    return () => ipcRenderer.removeListener('open-preferences', h);
+  },
   onDataChanged: (cb) => {
     const h = (_e, d) => cb(d);
     ipcRenderer.on('data-changed', h);

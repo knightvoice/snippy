@@ -142,6 +142,18 @@ function normalize(data) {
   if (!groups) groups = defaultData().groups;
   const groupsN = groups.map(normalizeGroup);
 
+  // A folder can't end up inside itself (A in B, B in A, or A in A — e.g. from
+  // a hand-edited or broken import). Such a loop would hide its snippets, so
+  // the folder that closes the loop is moved back to the top level.
+  const byId = new Map(groupsN.map((g) => [g.id, g]));
+  for (const g of groupsN) {
+    const chain = new Set([g.id]);
+    for (let p = g.parentId; p && byId.has(p); p = byId.get(p).parentId) {
+      if (chain.has(p)) { g.parentId = null; break; }
+      chain.add(p);
+    }
+  }
+
   // Per-snippet {counter} values. Keep only counters whose snippet still exists,
   // so deleting a snippet drops its count (a fresh snippet starts again at 1).
   const liveIds = new Set();
@@ -169,11 +181,43 @@ function load() {
     if (existed) {
       try { fs.copyFileSync(dbPath(), dbPath() + '.corrupt'); } catch {}
       console.error('[store] data file unreadable; kept a .corrupt backup:', err && err.message);
+      const restored = loadNewestBackup();
+      if (restored) return restored;
       return normalize({ settings: {}, groups: [] });
     }
     const d = defaultData();
     save(d);
     return d;
+  }
+}
+
+// The data file couldn't be read: fall back to the newest automatic backup that
+// can, so the library comes back by itself instead of opening empty.
+function loadNewestBackup() {
+  let files = [];
+  try { files = fs.readdirSync(backupDir()).filter((f) => /^snippy-data-.*\.json$/.test(f)).sort().reverse(); } catch { return null; }
+  for (const f of files) {
+    try {
+      let txt = fs.readFileSync(path.join(backupDir(), f), 'utf8');
+      if (txt.charCodeAt(0) === 0xFEFF) txt = txt.slice(1);
+      const d = normalize(JSON.parse(txt));
+      console.error('[store] restored the library from backup', f);
+      return d;
+    } catch {}
+  }
+  return null;
+}
+
+// Write a file so it's never left half-written: write a temporary copy next to
+// it, then swap it in with one rename. If the swap is refused (antivirus or
+// sync tools can briefly lock the file on Windows), write it directly.
+function writeFileSafe(file, text) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, text, 'utf8');
+  try { fs.renameSync(tmp, file); }
+  catch {
+    fs.writeFileSync(file, text, 'utf8');
+    try { fs.unlinkSync(tmp); } catch {}
   }
 }
 
@@ -188,18 +232,25 @@ function writeSharedLibrary(out) {
       app: 'snippy', format: 'snippy-library', version: DB_VERSION,
       exportedAt: new Date().toISOString(), groups: out.groups
     };
-    fs.writeFileSync(path.join(app.getPath('userData'), SHARED_LIBRARY_NAME), JSON.stringify(payload, null, 2), 'utf8');
+    writeFileSafe(path.join(app.getPath('userData'), SHARED_LIBRARY_NAME), JSON.stringify(payload, null, 2));
   } catch (err) {
     console.error('[store] shared library write failed:', err && err.message);
   }
 }
 
+// The groups the shareable copy was last written from. Saves that only change
+// usage numbers (one after every expansion) pass the same groups again, so the
+// second large file is only rewritten when the library itself changed.
+let sharedFrom = null;
 function save(data) {
   const out = normalize(data);
   rotateBackup();  // snapshot the previous version before overwriting it
   fs.mkdirSync(path.dirname(dbPath()), { recursive: true });
-  fs.writeFileSync(dbPath(), JSON.stringify(out, null, 2), 'utf8');
-  writeSharedLibrary(out); // keep the shareable "My Snippets.snippy" in sync
+  writeFileSafe(dbPath(), JSON.stringify(out, null, 2));
+  if (!data || data.groups !== sharedFrom) {
+    writeSharedLibrary(out); // keep the shareable "My Snippets.snippy" in sync
+    sharedFrom = data ? data.groups : null;
+  }
   return out;
 }
 

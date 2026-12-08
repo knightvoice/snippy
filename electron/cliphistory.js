@@ -20,13 +20,31 @@ if (process.platform === 'win32') {
     const GetClipboardSequenceNumber = user32.func('uint32 __stdcall GetClipboardSequenceNumber()');
     const RegisterClipboardFormatW = user32.func('uint32 __stdcall RegisterClipboardFormatW(const char16_t *name)');
     const IsClipboardFormatAvailable = user32.func('bool __stdcall IsClipboardFormatAvailable(uint32 format)');
+    const OpenClipboard = user32.func('bool __stdcall OpenClipboard(intptr_t hWnd)');
+    const CloseClipboard = user32.func('bool __stdcall CloseClipboard()');
+    const GetClipboardData = user32.func('void * __stdcall GetClipboardData(uint32 uFormat)');
+    const kernel32 = koffi.load('kernel32.dll');
+    const GlobalLock = kernel32.func('void * __stdcall GlobalLock(void *hMem)');
+    const GlobalUnlock = kernel32.func('bool __stdcall GlobalUnlock(void *hMem)');
     // Password managers (KeePass, 1Password, Bitwarden…) set these so clipboard
     // history tools leave their copies alone.
-    const PRIVATE = ['ExcludeClipboardContentFromMonitorProcessing', 'Clipboard Viewer Ignore', 'CanIncludeInClipboardHistory']
+    const PRIVATE = ['ExcludeClipboardContentFromMonitorProcessing', 'Clipboard Viewer Ignore']
       .map((n) => RegisterClipboardFormatW(n)).filter(Boolean);
+    // This one holds a number: 0 = keep out of history, anything else = allowed.
+    const CAN_INCLUDE = RegisterClipboardFormatW('CanIncludeInClipboardHistory');
+    const canInclude = () => {
+      if (!OpenClipboard(0)) return false; // can't read it: stay on the safe side
+      try {
+        const h = GetClipboardData(CAN_INCLUDE);
+        const p = h && GlobalLock(h);
+        if (!p) return false;
+        try { return koffi.decode(p, 'uint32') !== 0; } finally { GlobalUnlock(h); }
+      } finally { CloseClipboard(); }
+    };
     win = {
       seq: () => GetClipboardSequenceNumber(),
       isPrivate: () => PRIVATE.some((f) => IsClipboardFormatAvailable(f))
+        || (!!CAN_INCLUDE && IsClipboardFormatAvailable(CAN_INCLUDE) && !canInclude())
     };
   } catch (e) {
     console.warn('[cliphistory] Windows clipboard helpers unavailable:', e.message);

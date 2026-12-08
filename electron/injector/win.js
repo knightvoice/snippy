@@ -92,7 +92,7 @@ function pasteExpansion(backspaces, caretLeft) {
   ev.push(keyEvent(VK_V, 0, KEYEVENTF_KEYUP));
   ev.push(keyEvent(VK_CONTROL, 0, KEYEVENTF_KEYUP));
   for (let i = 0; i < (caretLeft || 0); i++) vkDownUp(ev, VK_LEFT);
-  SendInput(ev.length, ev, koffi.sizeof(INPUT));
+  return SendInput(ev.length, ev, koffi.sizeof(INPUT)); // events actually sent
 }
 
 function pasteEventCount(backspaces, caretLeft) {

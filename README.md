@@ -29,7 +29,7 @@ Not sure which Mac you have? Apple menu  ▸ **About This Mac**: "Chip: Apple M�
 Silicon (`arm64`), "Processor: Intel" means Intel (`x64`).
 
 Snippy keeps running in the system tray (the menu bar on a Mac) after you close the window. Click
-its icon to reopen it.
+its icon to reopen it, or right-click it for **Preferences…**, clipboard history and more.
 
 ### Setting up Snippy on a Mac
 

@@ -47,7 +47,10 @@ function run(cmd, args) {
 async function download(info, onProgress) {
   const file = pickZip(info && info.files);
   if (!file) throw new Error('This release has no Mac update for your computer yet.');
-  const url = /^https?:/i.test(file.url)
+  // Never install something that can't be checked against the release's checksum.
+  if (!file.sha512) throw new Error('This update has no checksum to verify it with. Download it from GitHub instead.');
+  if (/^http:/i.test(file.url)) throw new Error('Refusing an update offered over an insecure connection.');
+  const url = /^https:/i.test(file.url)
     ? file.url
     : `https://github.com/${REPO}/releases/download/v${info.version}/${encodeURIComponent(file.url)}`;
 
@@ -77,7 +80,7 @@ async function download(info, onProgress) {
   } finally {
     await new Promise((resolve) => out.end(resolve));
   }
-  if (file.sha512 && hash.digest('base64') !== file.sha512) {
+  if (hash.digest('base64') !== file.sha512) {
     fs.rmSync(dir, { recursive: true, force: true });
     throw new Error('The downloaded update didn’t match the release. It will be tried again next time.');
   }
