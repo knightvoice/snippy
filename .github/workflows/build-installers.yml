@@ -35,7 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Intel Mac machine: GitHub's Apple-silicon ones (macos-latest) were
+          # often too busy to start a job within 15 minutes. It still builds
+          # both the Apple-silicon and Intel versions.
+          - os: macos-15-intel
             flags: --mac
             artifact: Snippy-macOS
             glob: dist-installer/*.dmg
@@ -78,7 +81,7 @@ jobs:
       # certificate for signing once it trusts it, so trust it on this build
       # machine first. Without the secrets the app is ad-hoc signed as before.
       - name: Trust the Mac signing certificate
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-15-intel'
         shell: bash
         env:
           MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
@@ -104,8 +107,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # Mac signing certificate (see above); left empty on Windows.
-          CSC_LINK: ${{ matrix.os == 'macos-latest' && secrets.MAC_CERT_P12 || '' }}
-          CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.MAC_CERT_PASSWORD || '' }}
+          CSC_LINK: ${{ matrix.os == 'macos-15-intel' && secrets.MAC_CERT_P12 || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-15-intel' && secrets.MAC_CERT_PASSWORD || '' }}
           # Windows code signing (removes the SmartScreen "unknown publisher"
           # warning). Add these repository secrets once you have a certificate
           # issued to KnightVoice: WIN_CSC_LINK = the .pfx file as base64,
@@ -118,7 +121,7 @@ jobs:
       # The "designated" line is what macOS ties the permissions to: with the
       # certificate it names the certificate, so it's the same for every version.
       - name: Check the Mac signature
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-15-intel'
         shell: bash
         run: |
           for app in dist-installer/mac*/Snippy.app; do
