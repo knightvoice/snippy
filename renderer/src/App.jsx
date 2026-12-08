@@ -3,6 +3,7 @@ import MenuBar from './MenuBar.jsx';
 import { Modal, HotkeyInput, Toggle } from './components.jsx';
 import Icon, { LogoMark } from './icons.jsx';
 import RichEditor from './RichEditor.jsx';
+import IntroSplash from './IntroSplash.jsx';
 import { textToHtml, htmlToText, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
 
 const localId = (p = 's') => p + '-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
@@ -54,8 +55,9 @@ export default function App() {
   const [showTest, setShowTest] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showMacros, setShowMacros] = useState(false);
-  const [intro, setIntro] = useState(true);          // opening splash
-  const [introLeaving, setIntroLeaving] = useState(false);
+  const [intro, setIntro] = useState(true);          // opening splash (IntroSplash.jsx)
+  const [entering, setEntering] = useState(false);   // app settling in as the splash fades
+  const [loaded, setLoaded] = useState(false);       // first data has arrived and been drawn
   const [confirmGid, setConfirmGid] = useState(null); // group pending delete confirmation
   const [testHit, setTestHit] = useState(null);
   const [lastExpanded, setLastExpanded] = useState(null); // { id, groupId }
@@ -94,7 +96,6 @@ export default function App() {
   const lastEditAt = useRef(null);
   const lastEditKey = useRef(null);
   const lastPushLen = useRef(0);
-  const skipAutosave = useRef(false);
   const pendingDraft = useRef(null); // edits waiting for the auto-save timer
 
   const newFromTextRef = useRef(null);
@@ -143,6 +144,7 @@ export default function App() {
     setPlatform(d.platform || '');
     setInjectionSupported(!!d.injectionSupported);
     if (d.version) setVersion(d.version);
+    setLoaded(true);
   }
 
   function showToast(msg) {
@@ -464,10 +466,10 @@ export default function App() {
   function restoreSnapshot(snap, msg) {
     clearTimeout(saveTimer.current);
     pendingDraft.current = null;          // the restored state replaces unsaved edits
-    skipAutosave.current = true;          // the restore itself isn't a new edit
     lastEditAt.current = null; lastEditKey.current = null;
-    setData(snap.data);
-    window.api.saveData(snap.data);
+    // The snapshot's editor text may include edits that weren't auto-saved yet
+    // when it was taken: store them too, so what Undo shows is what's saved.
+    commit(withDraft(snap.data, snap.draft));
     setSel(snap.sel || { groupId: null, snippetId: null });
     setDraft(snap.draft || null);
     showToast(msg);
@@ -476,6 +478,22 @@ export default function App() {
       const el = expansionRef.current;
       if (el) { const n = el.value.length; try { el.focus(); el.setSelectionRange(n, n); } catch {} }
     });
+  }
+
+  // The library `d` with a draft's editor fields written into its snippet (only
+  // if they differ, and only if that snippet still exists).
+  function withDraft(d, dr) {
+    if (!d || !dr) return d;
+    const gs = d.groups || [];
+    const g = gs.find((x) => (x.snippets || []).some((s) => s.id === dr.id));
+    if (!g) return d;
+    const s = g.snippets.find((x) => x.id === dr.id);
+    if (dr.abbreviation === s.abbreviation && dr.expansion === s.expansion && dr.label === s.label
+        && (dr.format || 'plain') === (s.format || 'plain') && (dr.html || '') === (s.html || '')) return d;
+    const merged = { ...s, abbreviation: dr.abbreviation, expansion: dr.expansion, label: dr.label,
+      format: dr.format, html: dr.html, updatedAt: Date.now() };
+    return { ...d, groups: gs.map((x) => (x.id === g.id
+      ? { ...x, snippets: x.snippets.map((y) => (y.id === s.id ? merged : y)) } : x)) };
   }
 
   // --- settings ---
@@ -576,7 +594,6 @@ export default function App() {
 
   // auto-save: debounce writes whenever the draft diverges from what's stored
   useEffect(() => {
-    if (skipAutosave.current) { skipAutosave.current = false; pendingDraft.current = null; return; } // restore, not an edit
     if (!draft || !selectedSnippet) { pendingDraft.current = null; return; }
     const s = selectedSnippet.snippet;
     if (draft.abbreviation === s.abbreviation && draft.expansion === s.expansion && draft.label === s.label
@@ -596,14 +613,6 @@ export default function App() {
       if (d && (!draftRef.current || draftRef.current.id !== d.id)) { pendingDraft.current = null; writeDraft(d); }
     };
   }, [draft]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // opening splash: logo fades in centered, then the overlay fades away.
-  useEffect(() => {
-    if (!intro) return;
-    const t1 = setTimeout(() => setIntroLeaving(true), 650);
-    const t2 = setTimeout(() => setIntro(false), 950);
-    return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, []);
 
   // keep engine test-mode in sync with the test page
   useEffect(() => {
@@ -741,17 +750,11 @@ export default function App() {
   }
 
   return (
-    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}`}
+    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}${entering ? ' entering' : ''}`}
          onClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}
          onAuxClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}>
-      {intro && (
-        <div className={`intro-splash${introLeaving ? ' leaving' : ''}`} aria-hidden="true">
-          <div className="intro-mark">
-            <LogoMark size={64} />
-            <span className="intro-name">Snippy</span>
-          </div>
-        </div>
-      )}
+      {intro && <IntroSplash ready={loaded} onLeave={() => setEntering(true)}
+                             onDone={() => { setIntro(false); setEntering(false); }} />}
 
       <header className="appbar">
         <div className="brand">
@@ -1486,7 +1489,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.8'}</p>
+        <p className="dim small">Version {version || '0.1.9'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.

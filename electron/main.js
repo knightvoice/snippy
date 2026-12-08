@@ -11,6 +11,7 @@ const { autoUpdater } = require('electron-updater');
 const IS_MAC = process.platform === 'darwin';
 const macUpdate = IS_MAC ? require('./macupdate') : null;
 const macperms = IS_MAC ? require('./macperms') : null;
+const closeanim = require('./closeanim');
 let macDownloading = false;
 
 // Allow the renderer's expansion "beep" to play without a user gesture.
@@ -318,7 +319,13 @@ function setEnabled(on) {
 // --- window ---
 function createWindow(opts) {
   const wantShow = !opts || opts.show !== false;
-  if (mainWindow) { if (wantShow) { mainWindow.show(); mainWindow.focus(); } return; }
+  if (mainWindow) {
+    if (wantShow) {
+      closeanim.abort(); // reopened while the close animation runs
+      mainWindow.show(); mainWindow.focus();
+    }
+    return;
+  }
   mainWindow = new BrowserWindow({
     width: 1000, height: 680, minWidth: 780, minHeight: 500, show: wantShow,
     title: 'Snippy', icon: ICON_PATH, backgroundColor: '#101216',
@@ -354,9 +361,18 @@ function createWindow(opts) {
     menu.popup();
   });
 
-  mainWindow.on('close', (e) => { if (!quitting) { e.preventDefault(); mainWindow.hide(); } });
+  mainWindow.on('close', (e) => { if (!quitting) { e.preventDefault(); closeanim.squeezeAway(mainWindow, { light: data.settings.theme === 'light' }); } });
   try { engine.clipboardOwner = mainWindow.getNativeWindowHandle(); } catch {}
   mainWindow.on('closed', () => { mainWindow = null; engine.clipboardOwner = null; });
+}
+
+// Quit from the tray: play the close animation first if the window is open.
+async function quitSnippy() {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+    try { await closeanim.squeezeAway(mainWindow, { light: data.settings.theme === 'light' }); } catch {}
+  }
+  quitting = true;
+  app.quit();
 }
 
 // --- frameless popup windows (fill-in form + quick search) ---
@@ -437,7 +453,7 @@ function buildTrayMenu() {
     { label: 'Expansion enabled', type: 'checkbox', checked: data.settings.enabled, click: (i) => setEnabled(i.checked) },
     { label: 'Clipboard history', enabled: data.settings.clipHistory !== false, click: () => openClips() },
     { type: 'separator' },
-    { label: 'Quit Snippy', click: () => { quitting = true; app.quit(); } }
+    { label: 'Quit Snippy', click: () => quitSnippy() }
   ]);
 }
 // Show the main window with the Preferences dialog open.
@@ -603,7 +619,7 @@ ipcMain.handle('fetch-image', async (_e, url) => {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > MAX_FETCH_IMAGE) { try { reader.cancel(); } catch {} return null; }
+      if (size > MAX_FETCH_IMAGE) { reader.cancel().catch(() => {}); return null; }
       parts.push(Buffer.from(value));
     }
     return `data:${type};base64,${Buffer.concat(parts).toString('base64')}`;
