@@ -77,19 +77,9 @@ jobs:
       # MAC_CERT_PASSWORD = its password; the public half is
       # build/snippy-signing-cert.pem). It never changes, so macOS treats each
       # new version as the same app and keeps its Accessibility and Input
-      # Monitoring permissions after an update. macOS only offers a
-      # certificate for signing once it trusts it, so trust it on this build
-      # machine first. Without the secrets the app is ad-hoc signed as before.
-      - name: Trust the Mac signing certificate
-        if: matrix.os == 'macos-15-intel'
-        shell: bash
-        env:
-          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
-        run: |
-          if [ -z "$MAC_CERT_P12" ]; then echo "No Mac signing certificate: the app will be ad-hoc signed."; exit 0; fi
-          sudo security authorizationdb write com.apple.trust-settings.admin allow
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain build/snippy-signing-cert.pem
-
+      # Monitoring permissions after an update. electron-builder imports it
+      # from CSC_LINK into a temporary keychain and build/mac-sign.js signs
+      # with it. Without the secrets the app is ad-hoc signed as before.
       - name: Build installer
         shell: bash
         run: |
@@ -97,10 +87,9 @@ jobs:
           npm run build:renderer
           args=(${{ matrix.flags }} --publish ${{ steps.pub.outputs.policy }})
           if [ "$RUNNER_OS" = "macOS" ] && [ -n "$CSC_LINK" ]; then
-            # Sign with the certificate above. No timestamp: a self-signed
-            # certificate doesn't need one, and the build then doesn't depend
-            # on Apple's timestamp server.
-            args+=("-c.mac.identity=KnightVoice Snippy Signing" "-c.mac.timestamp=none")
+            # No timestamp: a self-signed certificate doesn't need one, and the
+            # build then doesn't depend on Apple's timestamp server.
+            args+=("-c.mac.sign=./build/mac-sign.js" "-c.mac.timestamp=none")
           fi
           npx electron-builder "${args[@]}"
         env:
