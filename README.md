@@ -78,21 +78,30 @@ window, so you can type abbreviations while editing; use the **Test** button the
 
 #### Expansion doesn't work on a Mac?
 
-1. **Restart Snippy** (⌘Q, then open it again). This fixes it most of the time, especially right
-   after granting permissions or after an update.
-2. Check the **Expansion** switch (top right) and the snippet's group switch are on.
-3. Close any open password box, and in Terminal untick **Secure Keyboard Entry**: macOS blocks
+1. **Snippy asks for permission, but it's already switched on?** After an update, macOS can keep
+   the switch for the *previous* Snippy, so switching it off and on doesn't help. Up to 0.1.9
+   every version looked like a different app to macOS; from 0.1.10 on, every version is signed
+   with the same certificate, so this should only happen once more, on the update to 0.1.10.
+   Quit Snippy, select it
+   in **Accessibility** and **Input Monitoring**, click **−** to remove it, then open Snippy and
+   switch it on again in both lists. If it isn't in a list, add it with **+** (choose Snippy in
+   Applications). From version 0.1.10 on, Snippy removes the old entries by itself after an
+   update, so you only need to switch it on again. In Terminal,
+   `tccutil reset Accessibility com.knightvoice.snippy` and
+   `tccutil reset ListenEvent com.knightvoice.snippy` remove the old entries too.
+2. **Restart Snippy** (⌘Q, then open it again). This fixes it most of the time, especially right
+   after granting permissions.
+3. Check the **Expansion** switch (top right) and the snippet's group switch are on.
+4. Close any open password box, and in Terminal untick **Secure Keyboard Entry**: macOS blocks
    typing helpers while either is active.
-4. Still nothing: quit Snippy, remove it from **Accessibility** and **Input Monitoring** with **−**,
-   open Snippy, add it back to both lists, and restart it once more. Because Snippy isn't signed
-   with a paid certificate, macOS can lose these permissions after an update.
 
 ### Updates
 
 Snippy checks for a new version on launch (or *File ▸ Check for updates*), downloads it in the
 background, and asks whether to restart now or install it the next time you quit.
-On a Mac, Snippy has to be in the Applications folder to update itself, and macOS may ask you to
-allow Accessibility and Input Monitoring again after an update (see *Expansion doesn't work on a Mac?* below).
+On a Mac, Snippy has to be in the Applications folder to update itself. The update to 0.1.10
+asks you to switch Snippy on in Accessibility and Input Monitoring once more; after that, updates
+keep the permissions (see *Expansion doesn't work on a Mac?* above).
 
 ## How to use it
 
@@ -227,6 +236,10 @@ anywhere: type to filter, ↑/↓ to choose, Enter to insert.
 
 - **General**: light or dark theme, launch at login (optionally hidden in the tray), clipboard
   history on/off, English spell-check in the editor (right-click a flagged word for suggestions).
+  On Windows, **Run as administrator** lets Snippy expand in apps that themselves run as
+  administrator (Windows blocks ordinary apps from typing into those). Windows then asks for
+  permission each time Snippy starts, and dragging files or pictures from other apps into the
+  editor doesn't work while it's on. Needs a Windows account with administrator rights.
 - **Expansion**: type keystrokes (default) or clipboard paste, smart case, optional sound on expand.
 - **Hotkeys**: global shortcuts for clipboard history, quick search, and turning expansion on, off or toggling it.
 - **Apps**: expand in all apps, only a chosen set, or everywhere except a set.

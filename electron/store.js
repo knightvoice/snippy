@@ -61,6 +61,7 @@ const DEFAULT_SETTINGS = {
   launchAtLogin: false,    // start Snippy when you log in to Windows
   startHidden: false,      // when launched at login, start hidden in the tray
   autoUpdate: true,        // check GitHub for a newer version on launch
+  runAsAdmin: false,       // Windows: start with administrator rights (to expand in admin apps)
   sidebarWidth: 340        // width of the snippet list pane (px), user-resizable
 };
 

@@ -10,3 +10,7 @@ assets/icon.icns
 
 # personal snippet exports
 *.snippy
+
+# signing keys never go in the repository (only the public build/snippy-signing-cert.pem does)
+*.p12
+*.pfx

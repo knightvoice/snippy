@@ -3,7 +3,6 @@ import MenuBar from './MenuBar.jsx';
 import { Modal, HotkeyInput, Toggle } from './components.jsx';
 import Icon, { LogoMark } from './icons.jsx';
 import RichEditor from './RichEditor.jsx';
-import IntroSplash from './IntroSplash.jsx';
 import { textToHtml, htmlToText, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
 
 const localId = (p = 's') => p + '-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
@@ -45,6 +44,7 @@ export default function App() {
   const [platform, setPlatform] = useState('');
   const [version, setVersion] = useState('');
   const [injectionSupported, setInjectionSupported] = useState(true);
+  const [admin, setAdmin] = useState(null); // Windows: { supported, elevated, adminAccount, declined }
   const [sel, setSel] = useState({ groupId: null, snippetId: null });
   const [draft, setDraft] = useState(null);
   const [filter, setFilter] = useState('');
@@ -55,9 +55,7 @@ export default function App() {
   const [showTest, setShowTest] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showMacros, setShowMacros] = useState(false);
-  const [intro, setIntro] = useState(true);          // opening splash (IntroSplash.jsx)
-  const [entering, setEntering] = useState(false);   // app settling in as the splash fades
-  const [loaded, setLoaded] = useState(false);       // first data has arrived and been drawn
+  const [loaded, setLoaded] = useState(false);       // first data has arrived
   const [confirmGid, setConfirmGid] = useState(null); // group pending delete confirmation
   const [testHit, setTestHit] = useState(null);
   const [lastExpanded, setLastExpanded] = useState(null); // { id, groupId }
@@ -132,6 +130,17 @@ export default function App() {
     return () => { offData && offData(); offExp && offExp(); offUpd && offUpd(); offClip && offClip(); offPrefs && offPrefs(); offStats && offStats(); };
   }, []);
 
+  // Once the first data has been drawn, tell the main process: the opening
+  // animation (electron/introanim.js) then grows the logo into this window.
+  useEffect(() => {
+    if (!loaded || !window.api.appReady) return;
+    let sent = false;
+    const send = () => { if (!sent) { sent = true; window.api.appReady(); } };
+    const raf = requestAnimationFrame(() => requestAnimationFrame(send));
+    const timer = setTimeout(send, 300); // the window is still hidden, so frames may not come
+    return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+  }, [loaded]);
+
   // keep the resizable sidebar width in sync with the saved setting
   useEffect(() => {
     const w = data.settings && data.settings.sidebarWidth;
@@ -144,6 +153,7 @@ export default function App() {
     setPlatform(d.platform || '');
     setInjectionSupported(!!d.injectionSupported);
     if (d.version) setVersion(d.version);
+    if (d.admin) setAdmin(d.admin);
     setLoaded(true);
   }
 
@@ -750,12 +760,9 @@ export default function App() {
   }
 
   return (
-    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}${entering ? ' entering' : ''}`}
+    <div className={`app theme-${theme}${resizing ? ' resizing' : ''}`}
          onClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}
          onAuxClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}>
-      {intro && <IntroSplash ready={loaded} onLeave={() => setEntering(true)}
-                             onDone={() => { setIntro(false); setEntering(false); }} />}
-
       <header className="appbar">
         <div className="brand">
           <LogoMark size={22} />
@@ -997,7 +1004,7 @@ export default function App() {
       </div>
 
       {showPrefs && (
-        <Preferences settings={settings} platform={platform} version={version} groups={groups} stats={data.stats || {}}
+        <Preferences settings={settings} platform={platform} admin={admin} version={version} groups={groups} stats={data.stats || {}}
                      conflictCount={conflicts.size} onOpenStats={() => { setShowPrefs(false); setShowStats(true); }}
                      onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
@@ -1195,7 +1202,7 @@ const PREF_ICON = {
   Apps: ['grid', 'sky'], Updates: ['refresh', 'green'], Data: ['database', 'rose'], 'Your Snippy': ['sparkles', 'teal']
 };
 
-function Preferences({ settings, platform, version, groups = [], stats = {}, conflictCount = 0, onOpenStats, onChange, onClose }) {
+function Preferences({ settings, platform, admin, version, groups = [], stats = {}, conflictCount = 0, onOpenStats, onChange, onClose }) {
   const [tab, setTab] = useState('General');
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
@@ -1213,6 +1220,29 @@ function Preferences({ settings, platform, version, groups = [], stats = {}, con
   }, []);
   const checkUpdates = () => { setUpd({ status: 'checking' }); window.api.checkForUpdates(); };
   const updBusy = upd.status === 'checking' || upd.status === 'downloading';
+
+  // Windows: Run as administrator. Saving the setting is immediate; Snippy then
+  // offers to restart. If Windows' permission prompt is refused it switches off.
+  const [adminBusy, setAdminBusy] = useState(false);
+  const showAdmin = platform === 'win32' && !!(admin && admin.supported);
+  async function toggleAdmin() {
+    if (adminBusy) return;
+    const on = !settings.runAsAdmin;
+    onChange({ runAsAdmin: on });
+    setAdminBusy(true);
+    try {
+      const r = await window.api.setRunAsAdmin(on);
+      if (r && r.declined) onChange({ runAsAdmin: false });
+    } catch {} finally { setAdminBusy(false); }
+  }
+  let adminState = '';
+  if (admin) {
+    if (!admin.adminAccount) adminState = ' This needs a Windows account with administrator rights.';
+    else if (admin.elevated && settings.runAsAdmin) adminState = ' Snippy is running as administrator now.';
+    else if (admin.elevated) adminState = ' Snippy keeps administrator rights until it restarts.';
+    else if (settings.runAsAdmin && admin.declined) adminState = ' Windows didn’t give permission when Snippy started, so it’s running normally.';
+    else if (settings.runAsAdmin) adminState = ' Takes effect the next time Snippy starts.';
+  }
 
   async function scan() {
     setLoadingApps(true);
@@ -1271,6 +1301,14 @@ function Preferences({ settings, platform, version, groups = [], stats = {}, con
               <PrefRow as="label" title="Start hidden in the tray" hint="Applies when Snippy launches at login.">
                 <Toggle small on={!!settings.startHidden} onChange={() => onChange({ startHidden: !settings.startHidden })} />
               </PrefRow>
+              {showAdmin && (
+                <PrefRow as="label" title="Run as administrator"
+                         hint={'Lets Snippy expand in apps that run as administrator. Windows asks for permission each time Snippy starts, '
+                           + 'and you can’t drag files or pictures from other apps into Snippy’s editor while it’s on.' + adminState}>
+                  <Toggle small on={!!settings.runAsAdmin} onChange={toggleAdmin}
+                          disabled={adminBusy || (!admin.adminAccount && !settings.runAsAdmin)} />
+                </PrefRow>
+              )}
             </section>
             <section className="pref-sec">
               <h3>Clipboard history</h3>
@@ -1489,7 +1527,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.9'}</p>
+        <p className="dim small">Version {version || '0.1.10'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.

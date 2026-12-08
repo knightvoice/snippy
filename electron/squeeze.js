@@ -1,6 +1,6 @@
 // Close animation (see squeeze.html). main.js calls prepare() with a picture of
 // the window, shows this window over it, hides the real one, then calls play().
-const TILE = 64; // the logo tile's size, same as the opening splash
+const TILE = 64; // the logo tile's size, same as the opening animation (intro.html)
 
 window.prepare = async (jpegBase64, light) => {
   document.documentElement.classList.toggle('light', !!light);

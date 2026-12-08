@@ -2,10 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import Icon from './icons.jsx';
 
 // Accessible on/off switch (a real button, so it works from the keyboard).
-export function Toggle({ on, label, onChange, small, stop, ariaLabel }) {
+export function Toggle({ on, label, onChange, small, stop, ariaLabel, disabled }) {
   const handle = (e) => { if (stop) e.stopPropagation(); onChange && onChange(e); };
   return (
-    <button type="button" role="switch" aria-checked={!!on} aria-label={label ? undefined : ariaLabel}
+    <button type="button" role="switch" aria-checked={!!on} aria-label={label ? undefined : ariaLabel} disabled={!!disabled}
             className={`switch ${on ? 'on' : 'off'} ${small ? 'small' : ''}`} onClick={handle}>
       <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>
       {label && <span className="switch-label">{label}</span>}

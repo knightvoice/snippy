@@ -69,15 +69,43 @@ jobs:
             echo "policy=never" >> "$GITHUB_OUTPUT"
           fi
 
+      # Mac signing: the Mac builds are signed with a free self-signed
+      # certificate (repository secrets MAC_CERT_P12 = the .p12 as base64 and
+      # MAC_CERT_PASSWORD = its password; the public half is
+      # build/snippy-signing-cert.pem). It never changes, so macOS treats each
+      # new version as the same app and keeps its Accessibility and Input
+      # Monitoring permissions after an update. macOS only offers a
+      # certificate for signing once it trusts it, so trust it on this build
+      # machine first. Without the secrets the app is ad-hoc signed as before.
+      - name: Trust the Mac signing certificate
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+        run: |
+          if [ -z "$MAC_CERT_P12" ]; then echo "No Mac signing certificate: the app will be ad-hoc signed."; exit 0; fi
+          sudo security authorizationdb write com.apple.trust-settings.admin allow
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain build/snippy-signing-cert.pem
+
       - name: Build installer
         shell: bash
         run: |
           npm run icon
           npm run build:renderer
-          npx electron-builder ${{ matrix.flags }} --publish ${{ steps.pub.outputs.policy }}
+          args=(${{ matrix.flags }} --publish ${{ steps.pub.outputs.policy }})
+          if [ "$RUNNER_OS" = "macOS" ] && [ -n "$CSC_LINK" ]; then
+            # Sign with the certificate above. No timestamp: a self-signed
+            # certificate doesn't need one, and the build then doesn't depend
+            # on Apple's timestamp server.
+            args+=("-c.mac.identity=KnightVoice Snippy Signing" "-c.mac.timestamp=none")
+          fi
+          npx electron-builder "${args[@]}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Mac signing certificate (see above); left empty on Windows.
+          CSC_LINK: ${{ matrix.os == 'macos-latest' && secrets.MAC_CERT_P12 || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.MAC_CERT_PASSWORD || '' }}
           # Windows code signing (removes the SmartScreen "unknown publisher"
           # warning). Add these repository secrets once you have a certificate
           # issued to KnightVoice: WIN_CSC_LINK = the .pfx file as base64,
@@ -85,6 +113,20 @@ jobs:
           # installer is built unsigned, exactly as before.
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+
+      # Show who signed the Mac app, and fail loudly if the signature is broken.
+      # The "designated" line is what macOS ties the permissions to: with the
+      # certificate it names the certificate, so it's the same for every version.
+      - name: Check the Mac signature
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          for app in dist-installer/mac*/Snippy.app; do
+            echo "== $app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign -d --verbose=2 "$app" 2>&1 | grep -E "^(Identifier|Authority|Signature|Runtime)" || true
+            codesign -d -r- "$app" 2>&1 | grep designated || true
+          done
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

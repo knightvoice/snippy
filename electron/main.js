@@ -12,7 +12,10 @@ const IS_MAC = process.platform === 'darwin';
 const macUpdate = IS_MAC ? require('./macupdate') : null;
 const macperms = IS_MAC ? require('./macperms') : null;
 const closeanim = require('./closeanim');
+const introanim = require('./introanim');
+const winadmin = require('./winadmin');
 let macDownloading = false;
+let adminDeclined = false; // "Run as administrator" is on, but Windows' prompt was refused at startup
 
 // Allow the renderer's expansion "beep" to play without a user gesture.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -40,8 +43,22 @@ function publicData() {
     stats: data.stats || store.emptyStats(),
     platform: process.platform,
     injectionSupported: injector.supported,
-    version: app.getVersion()
+    version: app.getVersion(),
+    admin: { ...winadmin.status(), declined: adminDeclined }
   };
+}
+
+// Close this Snippy and start a new one with (or without) administrator
+// rights. Returns false if that didn't happen (Windows' prompt was refused);
+// this Snippy then keeps running as it is.
+function restartSnippy(asAdmin, { hidden = false } = {}) {
+  flushStatsSave();
+  app.releaseSingleInstanceLock(); // so the new Snippy doesn't hand itself back to this one
+  const ok = asAdmin ? winadmin.startElevated(hidden ? ['--hidden'] : []) : winadmin.startNormal();
+  if (!ok) { app.requestSingleInstanceLock(); return false; }
+  quitting = true;
+  app.quit();
+  return true;
 }
 
 // --- auto-update (electron-updater reading GitHub Releases) ---
@@ -317,17 +334,34 @@ function setEnabled(on) {
 }
 
 // --- window ---
+// The main window's first showing plays the opening animation (introanim.js):
+// the logo appears on its own and grows into the window. `mainReady` resolves
+// once the app in the window has loaded and been drawn, so the logo grows into
+// the finished app.
+let introPending = false;
+let mainReady = Promise.resolve();
+let mainReadyResolve = () => {};
+ipcMain.on('app-ready', (e) => {
+  if (mainWindow && !mainWindow.isDestroyed() && e.sender === mainWindow.webContents) mainReadyResolve();
+});
+
+function showMainWindow() {
+  closeanim.abort(); // reopened while the close animation runs
+  if (introPending) {
+    introanim.play(mainWindow, { light: data.settings.theme === 'light', ready: mainReady });
+    return;
+  }
+  mainWindow.show(); mainWindow.focus();
+}
+
 function createWindow(opts) {
   const wantShow = !opts || opts.show !== false;
   if (mainWindow) {
-    if (wantShow) {
-      closeanim.abort(); // reopened while the close animation runs
-      mainWindow.show(); mainWindow.focus();
-    }
+    if (wantShow) showMainWindow();
     return;
   }
   mainWindow = new BrowserWindow({
-    width: 1000, height: 680, minWidth: 780, minHeight: 500, show: wantShow,
+    width: 1000, height: 680, minWidth: 780, minHeight: 500, show: false,
     title: 'Snippy', icon: ICON_PATH, backgroundColor: '#101216',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -335,6 +369,9 @@ function createWindow(opts) {
     }
   });
   mainWindow.setMenuBarVisibility(false);
+  introPending = true;
+  mainWindow.once('show', () => { introPending = false; }); // however it got shown
+  mainReady = new Promise((r) => { mainReadyResolve = r; });
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'dist', 'index.html'));
 
   mainWindow.webContents.on('did-finish-load', applySpellcheck);
@@ -364,6 +401,7 @@ function createWindow(opts) {
   mainWindow.on('close', (e) => { if (!quitting) { e.preventDefault(); closeanim.squeezeAway(mainWindow, { light: data.settings.theme === 'light' }); } });
   try { engine.clipboardOwner = mainWindow.getNativeWindowHandle(); } catch {}
   mainWindow.on('closed', () => { mainWindow = null; engine.clipboardOwner = null; });
+  if (wantShow) showMainWindow();
 }
 
 // Quit from the tray: play the close animation first if the window is open.
@@ -480,13 +518,22 @@ function startEngine() {
 // macOS: the keyboard hook may only start once Accessibility and Input
 // Monitoring are allowed. Starting it earlier can freeze Snippy on its first
 // launch, so until then we explain what to allow and check again every 2 s.
+//
+// The first time a new version runs (after an update), entries that are
+// switched on but not working belong to the previous build (see macperms.js).
+// Clear them first, so the entries macOS adds now are for this build.
+const lastRunFile = () => path.join(app.getPath('userData'), 'last-run-version');
 let permTimer = null;
-function startEngineWhenAllowed() {
-  if (macperms.allGranted()) { startEngine(); return; }
+async function startEngineWhenAllowed() {
+  let lastRun = '';
+  try { lastRun = fs.readFileSync(lastRunFile(), 'utf8').trim(); } catch {}
+  try { fs.writeFileSync(lastRunFile(), app.getVersion()); } catch {}
+  if (macperms.hookAllowed()) { startEngine(); return; }
+  if (lastRun !== app.getVersion()) await macperms.resetStale();
   console.log('[engine] waiting for macOS permissions:', JSON.stringify(macperms.status()));
   macperms.prompt();
   permTimer = setInterval(() => {
-    if (!macperms.allGranted()) return;
+    if (!macperms.hookAllowed()) return;
     clearInterval(permTimer); permTimer = null;
     console.log('[engine] macOS permissions granted, starting');
     startEngine();
@@ -495,17 +542,22 @@ function startEngineWhenAllowed() {
 }
 
 function showPermissionHelp() {
-  if (!permTimer) return; // granted in the meantime
+  if (!permTimer) return; // allowed in the meantime
   const s = macperms.status();
   const missing = [!s.accessibility && 'Accessibility', !s.inputMonitoring && 'Input Monitoring'].filter(Boolean);
   if (!missing.length) return;
+  const both = missing.length > 1;
   const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
   const opts = {
     type: 'info',
     title: 'Allow Snippy to use the keyboard',
     message: 'Snippy needs permission before it can expand snippets',
     detail: `Open System Settings ▸ Privacy & Security ▸ ${missing.join(' and ')}, and switch Snippy on`
-      + (missing.length > 1 ? ' in both lists' : '') + '.\n\nSnippy starts working by itself as soon as you allow it; there is no need to restart.',
+      + (both ? ' in both lists' : '') + '. If Snippy isn’t in a list, click + and add it from Applications. '
+      + 'Snippy starts working by itself as soon as you allow it.\n\n'
+      + 'Already switched on? macOS is still holding on to an older Snippy. Select Snippy in the list, '
+      + 'click − to remove it, then click + and add Snippy from Applications again. If it still doesn’t '
+      + 'expand, quit Snippy and open it again.',
     buttons: [!s.accessibility ? 'Open Accessibility' : 'Open Input Monitoring', 'Later'],
     defaultId: 0,
     cancelId: 1
@@ -515,7 +567,7 @@ function showPermissionHelp() {
     if (response !== 0) return;
     macperms.openSettings(!s.accessibility ? 'accessibility' : 'input');
     // After the first one is allowed, point at the second one too.
-    if (missing.length > 1) {
+    if (both) {
       const wait = setInterval(() => {
         if (!permTimer) { clearInterval(wait); return; }
         if (macperms.status().accessibility) { clearInterval(wait); showPermissionHelp(); }
@@ -534,6 +586,16 @@ if (!app.requestSingleInstanceLock()) {
     // or any other browser permission: refuse them all.
     try { session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false)); } catch {}
     data = store.load();
+    // Preferences ▸ Run as administrator: restart with admin rights before
+    // anything else starts. If Windows' prompt is refused, carry on normally.
+    if (!IS_MAC && data.settings.runAsAdmin && !winadmin.startedElevated()) {
+      const s = winadmin.status();
+      if (s.adminAccount && !s.elevated) {
+        if (restartSnippy(true, { hidden: process.argv.includes('--hidden') })) return;
+        adminDeclined = true;
+        console.log('[admin] Windows did not allow running as administrator; starting normally');
+      }
+    }
     engine.onExpand = (info) => {
       bumpStats(info.id, info.savedChars);
       // Sound is played in the renderer (Web Audio) so it's an actual soft beep.
@@ -548,7 +610,7 @@ if (!app.requestSingleInstanceLock()) {
     if (!IS_MAC) startEngine();
     createTray();
     createWindow({ show: !process.argv.includes('--hidden') });
-    if (IS_MAC) startEngineWhenAllowed();
+    if (IS_MAC) startEngineWhenAllowed().catch((e) => console.error('[engine] permission check failed:', e));
     applyAll();
     setupUpdater();
     if (data.settings.autoUpdate) setTimeout(() => checkForUpdates(), 4000);
@@ -558,7 +620,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('window-all-closed', () => {});
 app.on('before-quit', () => {
-  quitting = true; flushStatsSave(); engine.stop(); globalShortcut.unregisterAll();
+  quitting = true; introanim.abort(); flushStatsSave(); engine.stop(); globalShortcut.unregisterAll();
   // A Mac update the user chose to install "Later" goes in now (no relaunch).
   if (IS_MAC && macUpdate.hasUpdate()) { try { macUpdate.install(false); } catch (e) { console.error('[update] install failed:', e && e.message); } }
 });
@@ -627,6 +689,34 @@ ipcMain.handle('fetch-image', async (_e, url) => {
 });
 
 ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
+
+// Preferences ▸ Run as administrator was switched. The window has already saved
+// the setting; offer to restart now so it takes effect. Returns
+// { restarted } or { declined: true } when Windows' prompt was refused, in
+// which case the setting is switched back off.
+ipcMain.handle('set-run-as-admin', async (_e, on) => {
+  on = !!on;
+  const s = winadmin.status();
+  const setOff = () => { data.settings = { ...data.settings, runAsAdmin: false }; store.save(data); };
+  if (on && !s.adminAccount) { setOff(); return { restarted: false, declined: true }; }
+  if (on === s.elevated) return { restarted: false }; // already running the way it should
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const { response } = await dialog.showMessageBox(parent, {
+    type: 'question',
+    buttons: ['Restart now', 'Later'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Snippy',
+    message: on ? 'Restart Snippy as administrator?' : 'Restart Snippy without administrator rights?',
+    detail: on
+      ? 'Windows will ask for permission. From now on it asks each time Snippy starts.'
+      : 'Snippy will restart as a normal app.'
+  });
+  if (response !== 0) return { restarted: false };
+  if (restartSnippy(on)) return { restarted: true };
+  if (on) { setOff(); return { restarted: false, declined: true }; }
+  return { restarted: false };
+});
 
 // --- updates ---
 ipcMain.handle('check-for-updates', () => { checkForUpdates(); return updateState; });
