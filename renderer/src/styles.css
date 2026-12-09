@@ -90,9 +90,36 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 /* =========================================================================
    App bar: brand · menus · actions — one row instead of two
    ========================================================================= */
+/* Three columns: the two sides share the leftover width equally, so the
+   coffee button sits in the exact middle of the window. When a side needs
+   more room it takes it (max-content) and the button moves over instead of
+   overlapping anything. */
 .appbar {
-  display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 10px 0 14px;
+  display: grid; grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
+  align-items: center; gap: 10px; height: 44px; padding: 0 10px 0 14px;
   background: var(--surface); border-bottom: 1px solid var(--line); position: relative; z-index: 50;
+}
+.appbar-side { display: flex; align-items: center; gap: 10px; }
+.appbar-side.end { justify-content: flex-end; }
+
+/* Buy Me a Coffee: their yellow, so it's recognisable at a glance. */
+.coffee-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  height: 30px; padding: 0 14px 0 11px; border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, .14); background: #ffdd00; color: #1c1600;
+  font-size: 12.5px; font-weight: 650; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .22);
+  transition: transform var(--dur), box-shadow var(--dur), background var(--dur);
+}
+.coffee-btn:hover { background: #ffe433; transform: translateY(-1px); box-shadow: 0 4px 12px rgba(255, 221, 0, .28); }
+.coffee-btn:active { transform: none; box-shadow: 0 1px 2px rgba(0, 0, 0, .22); }
+.coffee-btn .icon { flex: none; }
+/* Narrow window: just the cup, so the bar never overflows (with the words it
+   needs about 880px and is only near the middle from about 940px; the
+   window can go down to 780). */
+@media (max-width: 940px) {
+  .coffee-label { display: none; }
+  .coffee-btn { width: 30px; padding: 0; }
 }
 .brand { display: flex; align-items: center; gap: 8px; padding-right: 8px; margin-right: 2px; border-right: 1px solid var(--line); height: 22px; }
 .brand-name { font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
@@ -237,7 +264,8 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
    Editor
    ========================================================================= */
 .editor { flex: 1; min-width: 0; display: flex; background: var(--bg); }
-.form { flex: 1; display: flex; flex-direction: column; gap: 18px; padding: 18px 24px 16px; min-height: 0; max-width: 980px; }
+/* In a short window the form scrolls instead of squeezing the text box shut. */
+.form { flex: 1; display: flex; flex-direction: column; gap: 18px; padding: 18px 24px 16px; min-height: 0; max-width: 980px; overflow-y: auto; }
 
 .editor-head { display: flex; align-items: flex-end; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .editor-title { flex: 1; min-width: 0; }
@@ -250,7 +278,9 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 .save-state.saved { color: var(--ok); }
 
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.field.grow { flex: 1; min-height: 0; }
+/* The expansion box takes the free space but never less than 245px (room for
+   the toolbars and a few lines); long text scrolls inside it. */
+.field.grow { flex: 1 0 245px; min-height: 0; }
 .field-row { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr; gap: 14px; }
 .field label { font-size: 12px; font-weight: 600; color: var(--text-2); }
 .field label .opt { font-weight: 400; color: var(--text-3); margin-left: 4px; }
@@ -273,7 +303,7 @@ select option { background: var(--surface); color: var(--text); }
 }
 .editor-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .editor-box textarea {
-  flex: 1; min-height: 120px; resize: none; border: none; background: transparent; padding: 12px 14px;
+  flex: 1; min-height: 64px; resize: none; border: none; background: transparent; padding: 12px 14px;
   font-family: var(--font-mono); font-size: 13px; line-height: 1.6;
   -webkit-user-select: text; user-select: text;
 }
@@ -409,6 +439,9 @@ code {
 .hotkey-btn:hover { border-color: var(--line-strong); }
 .hotkey-btn.empty { color: var(--text-3); font-family: var(--font); }
 .hotkey-btn.recording { border-color: var(--accent); color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft); font-family: var(--font); }
+.hotkey:has(.hotkey-taken) { flex-wrap: wrap; justify-content: flex-end; max-width: 240px; }
+.hotkey:has(.hotkey-taken) .hotkey-btn { border-color: var(--warn-text); }
+.hotkey-taken { flex-basis: 100%; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; font-size: 12px; color: var(--warn-text); }
 
 /* apps picker */
 .apps { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
@@ -561,7 +594,7 @@ body.popup { background: transparent; }
   border: 1px solid var(--accent); border-radius: var(--r-sm); -webkit-user-select: text; user-select: text;
 }
 .rt-area {
-  flex: 1; min-height: 120px; overflow-y: auto; padding: 12px 14px; font-size: 14px; line-height: 1.6;
+  flex: 1; min-height: 64px; overflow-y: auto; padding: 12px 14px; font-size: 14px; line-height: 1.6;
   -webkit-user-select: text; user-select: text; outline: none; word-wrap: break-word;
 }
 .rt-area:empty::before { content: attr(data-placeholder); color: var(--text-3); pointer-events: none; }

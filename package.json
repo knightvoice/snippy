@@ -1,6 +1,6 @@
 {
   "name": "snippy",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Snippy — a cross-platform text expander (Electron + React).",
   "main": "electron/main.js",
   "author": "KnightVoice",
@@ -35,6 +35,11 @@
       "assets/**/*",
       "package.json"
     ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false
+    },
     "asarUnpack": [
       "**/node_modules/koffi/**",
       "**/node_modules/uiohook-napi/**"

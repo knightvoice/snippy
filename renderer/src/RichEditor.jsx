@@ -1,6 +1,6 @@
 import React, { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import Icon from './icons.jsx';
-import { sanitizeHtml, readFileAsDataUrl, escapeHtml, imageFilesFrom, embedWebImages, htmlToText } from './richtext.js';
+import { sanitizeHtml, cleanHtml, readFileAsDataUrl, escapeHtml, imageFilesFrom, embedWebImages, htmlToText } from './richtext.js';
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // keep the library file a sane size
 
@@ -19,7 +19,8 @@ const RichEditor = forwardRef(function RichEditor({ value, onChange, spellCheck,
 
   useLayoutEffect(() => {
     if (el.current && value !== lastEmitted.current) {
-      el.current.innerHTML = value || '';
+      // Stored HTML may come from an imported library: show a cleaned copy.
+      el.current.innerHTML = cleanHtml(value || '');
       lastEmitted.current = value;
       savedRange.current = null; // the old caret pointed into nodes that no longer exist
     }

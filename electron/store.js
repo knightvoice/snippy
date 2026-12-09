@@ -217,8 +217,8 @@ function writeFileSafe(file, text) {
   fs.writeFileSync(tmp, text, 'utf8');
   try { fs.renameSync(tmp, file); }
   catch {
-    fs.writeFileSync(file, text, 'utf8');
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.writeFileSync(file, text, 'utf8'); }
+    finally { try { fs.unlinkSync(tmp); } catch {} } // no stray .tmp left behind, even if this fails too
   }
 }
 
@@ -242,17 +242,32 @@ function writeSharedLibrary(out) {
 // The groups the shareable copy was last written from. Saves that only change
 // usage numbers (one after every expansion) pass the same groups again, so the
 // second large file is only rewritten when the library itself changed.
+// The editor saves after every pause in typing, so the shareable copy waits
+// until the edits stop for 2 s and is then written once (flush() writes it
+// straight away, e.g. when Snippy quits).
+const SHARED_DELAY_MS = 2000;
 let sharedFrom = null;
+let sharedPending = null;
+let sharedTimer = null;
+function flush() {
+  clearTimeout(sharedTimer);
+  sharedTimer = null;
+  const out = sharedPending;
+  sharedPending = null;
+  if (out) writeSharedLibrary(out);
+}
 function save(data) {
   const out = normalize(data);
   rotateBackup();  // snapshot the previous version before overwriting it
   fs.mkdirSync(path.dirname(dbPath()), { recursive: true });
   writeFileSafe(dbPath(), JSON.stringify(out, null, 2));
   if (!data || data.groups !== sharedFrom) {
-    writeSharedLibrary(out); // keep the shareable "My Snippets.snippy" in sync
+    sharedPending = out; // keep the shareable "My Snippets.snippy" in sync
     sharedFrom = data ? data.groups : null;
+    clearTimeout(sharedTimer);
+    sharedTimer = setTimeout(flush, SHARED_DELAY_MS);
   }
   return out;
 }
 
-module.exports = { load, save, normalize, newId, dbPath, DB_VERSION, DEFAULT_SETTINGS, emptyStats };
+module.exports = { load, save, flush, normalize, newId, dbPath, DB_VERSION, DEFAULT_SETTINGS, emptyStats };

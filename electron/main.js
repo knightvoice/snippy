@@ -36,6 +36,24 @@ const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.png');
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Only Snippy's own pages may use the IPC calls below: the app window and its
+// popups, at their top level (not something loaded inside them). Those pages
+// only ever show Snippy's own files, so this is a second guard.
+function fromSnippy(e) {
+  const wc = e && e.sender;
+  if (!wc || wc.isDestroyed()) return false;
+  const own = [mainWindow, fillWindow, searchWindow, clipsWindow]
+    .some((w) => w && !w.isDestroyed() && w.webContents === wc);
+  const frame = e.senderFrame;
+  return own && !!frame && !frame.parent && /^file:/i.test(frame.url || '');
+}
+function handle(channel, fn) {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!fromSnippy(e)) { console.warn(`[ipc] refused "${channel}" from a page that isn't Snippy's`); return null; }
+    return fn(e, ...args);
+  });
+}
+
 function publicData() {
   return {
     settings: data.settings,
@@ -44,7 +62,8 @@ function publicData() {
     platform: process.platform,
     injectionSupported: injector.supported,
     version: app.getVersion(),
-    admin: { ...winadmin.status(), declined: adminDeclined }
+    admin: { ...winadmin.status(), declined: adminDeclined },
+    hotkeyFailed
   };
 }
 
@@ -63,6 +82,7 @@ function restartSnippy(asAdmin, { hidden = false } = {}) {
 
 // --- auto-update (electron-updater reading GitHub Releases) ---
 let updateState = { status: 'idle' }; // idle|checking|none|downloading|downloaded|error|dev
+let downloadingVersion = null;          // shown with the download progress
 function sendUpdate(state) {
   updateState = state;
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update-status', state);
@@ -73,6 +93,7 @@ function setupUpdater() {
   autoUpdater.on('checking-for-update', () => sendUpdate({ status: 'checking' }));
   autoUpdater.on('update-available', (info) => {
     const version = info && info.version;
+    downloadingVersion = version || null;
     if (!IS_MAC) { sendUpdate({ status: 'downloading', version, percent: 0 }); return; }
     if (macUpdate.hasUpdate()) { sendUpdate({ status: 'downloaded', version }); promptInstall(version); return; }
     if (macDownloading) return;
@@ -86,7 +107,7 @@ function setupUpdater() {
       .finally(() => { macDownloading = false; });
   });
   autoUpdater.on('update-not-available', () => sendUpdate({ status: 'none' }));
-  autoUpdater.on('download-progress', (p) => sendUpdate({ status: 'downloading', percent: Math.round((p && p.percent) || 0) }));
+  autoUpdater.on('download-progress', (p) => sendUpdate({ status: 'downloading', version: downloadingVersion, percent: Math.round((p && p.percent) || 0) }));
   autoUpdater.on('update-downloaded', (info) => {
     const v = info && info.version;
     sendUpdate({ status: 'downloaded', version: v });
@@ -153,6 +174,7 @@ function flushStatsSave() {
   clearTimeout(statsSaveTimer);
   statsSaveTimer = null;
   try { if (data) store.save(data); } catch (e) { console.error('[stats] flush failed:', e && e.message); }
+  try { store.flush(); } catch (e) { console.error('[store] flush failed:', e && e.message); }
 }
 
 function findSnippet(id) {
@@ -224,7 +246,7 @@ function openClips() {
 
 // Paste a history item into the app the user was in. It stays on the
 // clipboard afterwards (and moves to the top of the history), like Win+V.
-ipcMain.handle('paste-clip', async (_e, id) => {
+handle('paste-clip', async (_e, id) => {
   const t = clipsTarget; clipsTarget = null;
   clipsArmed = false;
   hidePopup(clipsWindow);
@@ -238,12 +260,12 @@ ipcMain.handle('paste-clip', async (_e, id) => {
   engine.injected(n, injector.pasteExpansion(0, 0));
   return true;
 });
-ipcMain.handle('remove-clip', (_e, id) => { cliphistory.remove(id); return cliphistory.list(); });
-ipcMain.handle('clear-clips', () => { cliphistory.clear(); return []; });
-ipcMain.handle('close-clips', () => { clipsTarget = null; clipsArmed = false; hidePopup(clipsWindow); return true; });
-ipcMain.handle('open-clips', () => { openClips(); return true; });
+handle('remove-clip', (_e, id) => { cliphistory.remove(id); return cliphistory.list(); });
+handle('clear-clips', () => { cliphistory.clear(); return []; });
+handle('close-clips', () => { clipsTarget = null; clipsArmed = false; hidePopup(clipsWindow); return true; });
+handle('open-clips', () => { openClips(); return true; });
 // Turn a copied text into a new snippet in the main window.
-ipcMain.handle('clip-to-snippet', (_e, id) => {
+handle('clip-to-snippet', (_e, id) => {
   const it = cliphistory.get(id);
   clipsTarget = null; clipsArmed = false;
   hidePopup(clipsWindow);
@@ -311,18 +333,27 @@ function applySpellcheck() {
   } catch {}
 }
 
+// Settings whose hotkey couldn't be registered: another app (or another
+// Snippy hotkey) already uses that combination, or it isn't a valid one.
+// Preferences ▸ Hotkeys shows a warning next to them.
+let hotkeyFailed = [];
 function registerHotkeys() {
   globalShortcut.unregisterAll();
   const s = data.settings;
-  const bind = (accel, fn) => {
+  const failed = [];
+  const bind = (key, fn) => {
+    const accel = s[key];
     if (!accel) return;
-    try { globalShortcut.register(accel, fn); } catch (e) { console.warn('[hotkey] bad accelerator', accel, e.message); }
+    let ok = false;
+    try { ok = globalShortcut.register(accel, fn); } catch (e) { console.warn('[hotkey] bad accelerator', accel, e.message); }
+    if (!ok) { failed.push(key); console.warn(`[hotkey] ${accel} is already in use or not valid`); }
   };
-  bind(s.hotkeyEnable, () => setEnabled(true));
-  bind(s.hotkeyDisable, () => setEnabled(false));
-  bind(s.hotkeyToggle, () => setEnabled(!data.settings.enabled));
-  bind(s.hotkeySearch, () => openSearch());
-  if (s.clipHistory !== false) bind(s.hotkeyClipboard, () => openClips());
+  bind('hotkeyEnable', () => setEnabled(true));
+  bind('hotkeyDisable', () => setEnabled(false));
+  bind('hotkeyToggle', () => setEnabled(!data.settings.enabled));
+  bind('hotkeySearch', () => openSearch());
+  if (s.clipHistory !== false) bind('hotkeyClipboard', () => openClips());
+  hotkeyFailed = failed;
 }
 
 function setEnabled(on) {
@@ -343,6 +374,18 @@ let mainReady = Promise.resolve();
 let mainReadyResolve = () => {};
 ipcMain.on('app-ready', (e) => {
   if (mainWindow && !mainWindow.isDestroyed() && e.sender === mainWindow.webContents) mainReadyResolve();
+});
+
+// "Buy me a coffee" in the app bar. The address is fixed here, so the page
+// can only ever open this one link in the browser.
+const COFFEE_URL = 'https://buymeacoffee.com/knightvoice';
+let coffeeOpenedAt = 0;
+ipcMain.on('open-coffee', (e) => {
+  if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) return;
+  const now = Date.now();
+  if (now - coffeeOpenedAt < 1500) return; // a double-click opens one tab, not two
+  coffeeOpenedAt = now;
+  shell.openExternal(COFFEE_URL).catch((err) => console.warn('[coffee] could not open the link:', err.message));
 });
 
 function showMainWindow() {
@@ -476,7 +519,10 @@ function openSearch() {
   }
   searchArmed = false;
   showPopup(searchWindow, () => {
-    searchWindow.webContents.send('search-show', { groups: data.groups });
+    // Only what the list shows: rich snippets' HTML (pictures, GIFs) stays here.
+    const groups = data.groups.map((g) => ({ name: g.name, snippets: (g.snippets || []).map((x) => ({
+      id: x.id, abbreviation: x.abbreviation, label: x.label, expansion: x.expansion })) }));
+    searchWindow.webContents.send('search-show', { groups });
     searchArmed = true;
   });
 }
@@ -626,44 +672,51 @@ app.on('before-quit', () => {
 });
 
 // --- IPC ---
-ipcMain.handle('get-data', () => publicData());
+handle('get-data', () => publicData());
 
-ipcMain.handle('save-data', (_e, incoming) => {
+// The window saves after every edit. The reply is kept small (the window
+// already has the library), and a failed write is reported instead of lost.
+handle('save-data', (_e, incoming) => {
+  if (!incoming || typeof incoming !== 'object') return { ok: false, error: 'nothing to save', hotkeyFailed };
   // The engine's in-memory per-snippet counters are authoritative; don't let a
   // stale renderer snapshot (which never carries counters) roll them back.
   const counters = engine._countersInit ? engine.counters : data.counters;
   data = store.normalize({ settings: incoming.settings, groups: incoming.groups, stats: data.stats, counters });
-  store.save(data);
   applyAll(); // setGroups prunes counters for any snippet the renderer removed
-  return publicData();
+  try { store.save(data); }
+  catch (e) {
+    console.error('[store] save failed:', e && e.message);
+    return { ok: false, error: (e && e.message) || 'unknown error', hotkeyFailed };
+  }
+  return { ok: true, hotkeyFailed };
 });
 
-ipcMain.handle('new-id', (_e, prefix) => store.newId(prefix));
+handle('new-id', (_e, prefix) => store.newId(prefix));
 
-ipcMain.handle('list-apps', () => {
+handle('list-apps', () => {
   try { return { supported: activeapp.supported, apps: activeapp.listApps() }; }
   catch { return { supported: false, apps: [] }; }
 });
 
-ipcMain.handle('copy-text', (_e, text) => {
+handle('copy-text', (_e, text) => {
   try { require('electron').clipboard.writeText(String(text || '')); return true; } catch { return false; }
 });
 
 // Live preview for the editor: what this (unsaved) draft would produce.
-ipcMain.handle('preview-snippet', (_e, snip) => {
+handle('preview-snippet', (_e, snip) => {
   try { return engine.preview(snip || {}); } catch (e) { return { error: e.message }; }
 });
 
 // Image on the OS clipboard (screenshots, images copied from Paint/Explorer…)
 // as a PNG data URL, for pasting into the rich-text editor.
-ipcMain.handle('read-clipboard-image', () => {
+handle('read-clipboard-image', () => {
   try { const img = clipboard.readImage(); return img.isEmpty() ? null : img.toDataURL(); } catch { return null; }
 });
 
 // Download a web image (e.g. a GIF copied from a website) so the snippet keeps
 // its own copy instead of depending on that site. Images only, 8 MB max.
 const MAX_FETCH_IMAGE = 8 * 1024 * 1024;
-ipcMain.handle('fetch-image', async (_e, url) => {
+handle('fetch-image', async (_e, url) => {
   try {
     if (!/^https:\/\//i.test(String(url))) return null;
     const res = await net.fetch(url);
@@ -688,13 +741,13 @@ ipcMain.handle('fetch-image', async (_e, url) => {
   } catch { return null; }
 });
 
-ipcMain.handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
+handle('set-test-mode', (_e, on) => { engine.setTestMode(!!on); return true; });
 
 // Preferences ▸ Run as administrator was switched. The window has already saved
 // the setting; offer to restart now so it takes effect. Returns
 // { restarted } or { declined: true } when Windows' prompt was refused, in
 // which case the setting is switched back off.
-ipcMain.handle('set-run-as-admin', async (_e, on) => {
+handle('set-run-as-admin', async (_e, on) => {
   on = !!on;
   const s = winadmin.status();
   const setOff = () => { data.settings = { ...data.settings, runAsAdmin: false }; store.save(data); };
@@ -719,9 +772,9 @@ ipcMain.handle('set-run-as-admin', async (_e, on) => {
 });
 
 // --- updates ---
-ipcMain.handle('check-for-updates', () => { checkForUpdates(); return updateState; });
-ipcMain.handle('get-update-state', () => updateState);
-ipcMain.handle('install-update', () => {
+handle('check-for-updates', () => { checkForUpdates(); return updateState; });
+handle('get-update-state', () => updateState);
+handle('install-update', () => {
   try { installUpdateNow(); }
   catch (e) { console.error('[update] install failed:', e && e.message); }
   return true;
@@ -732,7 +785,7 @@ ipcMain.handle('install-update', () => {
 // directly with shell.openPath rather than showItemInFolder("...select the
 // file..."): the latter fails on some shells (e.g. ExplorerPatcher) with a
 // "location is not available" dialog, while openPath is reliable.
-ipcMain.handle('reveal-data', async () => {
+handle('reveal-data', async () => {
   try {
     const dir = path.dirname(store.dbPath());
     fs.mkdirSync(dir, { recursive: true }); // ensure it exists before opening
@@ -746,7 +799,7 @@ ipcMain.handle('reveal-data', async () => {
 });
 
 // --- fill-in forms ---
-ipcMain.handle('submit-fillin', async (_e, values) => {
+handle('submit-fillin', async (_e, values) => {
   const p = pendingFill; pendingFill = null;
   hidePopup(fillWindow);
   if (!p) return false;
@@ -762,10 +815,10 @@ ipcMain.handle('submit-fillin', async (_e, values) => {
   }
   return true;
 });
-ipcMain.handle('cancel-fillin', () => { pendingFill = null; hidePopup(fillWindow); return true; });
+handle('cancel-fillin', () => { pendingFill = null; hidePopup(fillWindow); return true; });
 
 // --- quick-search popup ---
-ipcMain.handle('insert-snippet', async (_e, snippetId) => {
+handle('insert-snippet', async (_e, snippetId) => {
   const t = searchTarget; searchTarget = null;
   searchArmed = false;
   hidePopup(searchWindow);
@@ -791,9 +844,9 @@ ipcMain.handle('insert-snippet', async (_e, snippetId) => {
   }
   return true;
 });
-ipcMain.handle('close-search', () => { searchTarget = null; searchArmed = false; hidePopup(searchWindow); return true; });
+handle('close-search', () => { searchTarget = null; searchArmed = false; hidePopup(searchWindow); return true; });
 
-ipcMain.handle('export-library', async () => {
+handle('export-library', async () => {
   const res = await dialog.showSaveDialog(mainWindow, {
     title: 'Export snippets',
     defaultPath: 'my-snippets.snippy',
@@ -804,11 +857,12 @@ ipcMain.handle('export-library', async () => {
     app: 'snippy', format: 'snippy-library', version: store.DB_VERSION,
     exportedAt: new Date().toISOString(), groups: data.groups
   };
-  fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), 'utf8');
+  try { fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), 'utf8'); }
+  catch (e) { return { canceled: false, error: `Couldn’t write ${path.basename(res.filePath)}: ${e.message}` }; }
   return { canceled: false, path: res.filePath, count: data.groups.reduce((n, g) => n + g.snippets.length, 0) };
 });
 
-ipcMain.handle('import-library', async () => {
+handle('import-library', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
     title: 'Import snippets (select one or more files)',
     properties: ['openFile', 'multiSelections'],
@@ -839,8 +893,11 @@ ipcMain.handle('import-library', async () => {
   applyAll();
   notifyRenderer();
   const count = fresh.reduce((n, g) => n + g.snippets.length, 0);
+  // Plain-text snippets with {enter}, {key:…} and the like press keys in other
+  // apps. The window points them out, since the file came from somewhere else.
+  const pressKeys = fresh.reduce((n, g) => n + g.snippets.filter((x) => !(x.format === 'rich' && x.html) && engine.hasActions(String(x.expansion || ''))).length, 0);
   const files = res.filePaths.length - errors.length;
-  return { canceled: false, files, groups: fresh.length, count, errors };
+  return { canceled: false, files, groups: fresh.length, count, errors, pressKeys };
 });
 
 // One import file -> { groups } ready to append, or { error }.

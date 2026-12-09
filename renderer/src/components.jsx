@@ -46,8 +46,33 @@ export function Modal({ title, onClose, children, wide, size, bodyClass = '' }) 
   );
 }
 
-// Records a global-shortcut accelerator string (Electron format).
-export function HotkeyInput({ value, onChange }) {
+// The physical key that was pressed, as Electron names it. Read from the key's
+// position (e.code) rather than the character it typed, so Shift+1 is "1" not
+// "!", Option+A on a Mac is "A" not "å", and other keyboard layouts work.
+const CODE_NAMES = {
+  Space: 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+  Enter: 'Enter', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert',
+  Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';',
+  Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`',
+  NumpadAdd: 'numadd', NumpadSubtract: 'numsub', NumpadMultiply: 'nummult', NumpadDivide: 'numdiv', NumpadDecimal: 'numdec'
+};
+function keyName(e) {
+  const c = e.code || '';
+  let m;
+  if ((m = /^Key([A-Z])$/.exec(c))) return m[1];
+  if ((m = /^Digit([0-9])$/.exec(c))) return m[1];
+  if ((m = /^Numpad([0-9])$/.exec(c))) return 'num' + m[1];
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(c)) return c;
+  if (CODE_NAMES[c]) return CODE_NAMES[c];
+  const k = e.key || '';
+  return k.length === 1 ? k.toUpperCase() : (CODE_NAMES[k] || k);
+}
+
+// Records a global-shortcut accelerator string (Electron format). `taken`:
+// Snippy couldn't claim this shortcut (another app, or another Snippy hotkey,
+// already uses it).
+export function HotkeyInput({ value, onChange, taken }) {
   const [recording, setRecording] = useState(false);
 
   function onKeyDown(e) {
@@ -56,17 +81,19 @@ export function HotkeyInput({ value, onChange }) {
     e.stopPropagation();
     const key = e.key;
     if (key === 'Escape') { setRecording(false); return; }
+    const isMod = ['Control', 'Meta', 'Alt', 'Shift', 'AltGraph', 'OS'].includes(key);
+    if (isMod) return; // wait for a real key
     const parts = [];
     if (e.ctrlKey || e.metaKey) parts.push('CommandOrControl');
     if (e.altKey) parts.push('Alt');
     if (e.shiftKey) parts.push('Shift');
-    const isMod = ['Control', 'Meta', 'Alt', 'Shift'].includes(key);
-    if (isMod) return; // wait for a real key
-    let main = key.length === 1 ? key.toUpperCase() : key;
-    const map = { ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
-    if (map[main]) main = map[main];
+    const main = keyName(e);
+    if (!main) return;
+    const fKey = /^F\d+$/.test(main);
+    // A shortcut needs Ctrl, Alt or Cmd. Shift alone isn't enough: Shift+A
+    // would take every capital A away from every app. F-keys can use Shift.
+    if (!(e.ctrlKey || e.metaKey || e.altKey) && !(fKey && e.shiftKey)) return;
     parts.push(main);
-    if (parts.length < 2) return; // require at least one modifier
     onChange(parts.join('+'));
     setRecording(false);
   }
@@ -84,6 +111,11 @@ export function HotkeyInput({ value, onChange }) {
       >{recording ? 'Press a key combination…' : (value ? pretty(value) : 'Click to set')}</button>
       {value && !recording && (
         <button type="button" className="iconbtn" aria-label="Clear shortcut" title="Clear" onClick={() => onChange('')}><Icon name="x" size={14} /></button>
+      )}
+      {value && !recording && taken && (
+        <span className="hotkey-taken" role="alert">
+          <Icon name="alert" size={13} /> Already in use. Pick a different one.
+        </span>
       )}
     </span>
   );

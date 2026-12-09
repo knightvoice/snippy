@@ -3,7 +3,7 @@ import MenuBar from './MenuBar.jsx';
 import { Modal, HotkeyInput, Toggle } from './components.jsx';
 import Icon, { LogoMark } from './icons.jsx';
 import RichEditor from './RichEditor.jsx';
-import { textToHtml, htmlToText, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
+import { textToHtml, htmlToText, cleanHtml, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
 
 const localId = (p = 's') => p + '-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 
@@ -45,6 +45,7 @@ export default function App() {
   const [version, setVersion] = useState('');
   const [injectionSupported, setInjectionSupported] = useState(true);
   const [admin, setAdmin] = useState(null); // Windows: { supported, elevated, adminAccount, declined }
+  const [hotkeyFailed, setHotkeyFailed] = useState([]); // hotkey settings another app (or another Snippy hotkey) already uses
   const [sel, setSel] = useState({ groupId: null, snippetId: null });
   const [draft, setDraft] = useState(null);
   const [filter, setFilter] = useState('');
@@ -154,21 +155,31 @@ export default function App() {
     setInjectionSupported(!!d.injectionSupported);
     if (d.version) setVersion(d.version);
     if (d.admin) setAdmin(d.admin);
+    if (Array.isArray(d.hotkeyFailed)) setHotkeyFailed(d.hotkeyFailed);
     setLoaded(true);
   }
 
+  // Short notices go away after 2 s; longer ones (import results, errors) stay
+  // up long enough to read, up to 9 s.
   function showToast(msg) {
     setToast(msg);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 2000);
+    const ms = Math.min(9000, Math.max(2000, String(msg || '').length * 55));
+    toastTimer.current = setTimeout(() => setToast(null), ms);
   }
 
   // Persist: update local state and push to main.
   const commit = useCallback((next) => {
     dataRef.current = next; // so a save that runs before the next render builds on this
     setData(next);
-    window.api.saveData(next);
-  }, []);
+    Promise.resolve(window.api.saveData(next)).then((r) => {
+      if (!r) return;
+      if (Array.isArray(r.hotkeyFailed)) {
+        setHotkeyFailed((cur) => (cur.join() === r.hotkeyFailed.join() ? cur : r.hotkeyFailed));
+      }
+      if (r.ok === false) showToast(`Couldn’t save your changes to disk: ${r.error || 'unknown error'}`);
+    }).catch((e) => showToast(`Couldn’t save your changes: ${(e && e.message) || 'unknown error'}`));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // --- unified undo ---------------------------------------------------------
   // One history for everything: a snapshot captures the whole document, the
@@ -537,14 +548,19 @@ export default function App() {
 
   // --- import / export ---
   async function doExport() {
-    const r = await window.api.exportLibrary();
-    if (r.canceled) return;
+    let r;
+    try { r = await window.api.exportLibrary(); }
+    catch (e) { showToast(`Export failed: ${(e && e.message) || 'unknown error'}`); return; }
+    if (!r || r.canceled) return;
+    if (r.error) { showToast(r.error); return; }
     showToast(`Exported ${r.count} snippets`);
   }
   async function doImport() {
     recordDiscrete(); // snapshot the pre-import library so Ctrl+Z can revert it
-    const r = await window.api.importLibrary();
-    if (r.canceled || r.error) {
+    let r;
+    try { r = await window.api.importLibrary(); }
+    catch (e) { r = { error: `Import failed: ${(e && e.message) || 'unknown error'}` }; }
+    if (!r || r.canceled || r.error) {
       undoStack.current.pop(); setUndoCount(undoStack.current.length); // nothing changed
       if (r.error) showToast(r.error);
       return;
@@ -554,6 +570,9 @@ export default function App() {
     if (r.files > 1) msg += ` from ${r.files} files`;
     if (r.errors && r.errors.length === 1) msg += `. Skipped ${r.errors[0].file}: ${r.errors[0].error}`;
     else if (r.errors && r.errors.length) msg += `. Skipped ${r.errors.length} files that couldn't be read: ${r.errors.map((e) => e.file).join(', ')}`;
+    // Snippets that press keys ({enter}, {key:…}) can do a lot in other apps, so
+    // point them out when they come from someone else's file.
+    if (r.pressKeys) msg += `. ${r.pressKeys === 1 ? '1 of them presses' : r.pressKeys + ' of them press'} keys like {enter} or {key:…}: check ${r.pressKeys === 1 ? 'it' : 'them'} before use`;
     showToast(msg);
   }
 
@@ -730,6 +749,7 @@ export default function App() {
   }
 
   const showPreview = settings.showPreview !== false;
+  const previewHtml = React.useMemo(() => (preview && preview.rich ? cleanHtml(preview.html) : ''), [preview]);
   const previewKey = liveDraft ? [liveDraft.id, liveDraft.format, liveDraft.expansion, liveDraft.html].join('\u0001') : '';
   useEffect(() => {
     if (!liveDraft || !showPreview || !window.api.previewSnippet) { setPreview(null); return; }
@@ -741,8 +761,9 @@ export default function App() {
     return () => clearTimeout(t);
   }, [previewKey, showPreview, groups]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Every snippet with a trigger, for the Macros dialog (only built while it's open).
   const allSnippets = [];
-  for (const g of groups) for (const s of (g.snippets || [])) if (s.abbreviation) allSnippets.push({ ...s, groupName: g.name });
+  if (showMacros) for (const g of groups) for (const s of (g.snippets || [])) if (s.abbreviation) allSnippets.push({ ...s, groupName: g.name });
 
   // Up / Down arrows walk through the snippet rows (and open each one).
   function onListKeyDown(e) {
@@ -764,21 +785,29 @@ export default function App() {
          onClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}
          onAuxClickCapture={(e) => { if (e.target.closest && e.target.closest('a[href]')) e.preventDefault(); }}>
       <header className="appbar">
-        <div className="brand">
-          <LogoMark size={22} />
-          <span className="brand-name">Snippy</span>
+        <div className="appbar-side">
+          <div className="brand">
+            <LogoMark size={22} />
+            <span className="brand-name">Snippy</span>
+          </div>
+          <MenuBar menus={menus} />
         </div>
-        <MenuBar menus={menus} />
-        <div className="spacer" />
-        <button className="btn ghost sm" onClick={() => setShowStats(true)} title="Usage statistics">
-          <Icon name="chart" size={14} /> Usage statistics
+        <button className="coffee-btn" onClick={() => window.api.openCoffee()}
+                title="Support Snippy on Buy Me a Coffee" aria-label="Buy me a coffee">
+          <Icon name="coffee" size={15} stroke={2} />
+          <span className="coffee-label">Buy me a coffee</span>
         </button>
-        <button className="btn ghost sm" onClick={() => setShowTest(true)}>
-          <Icon name="play" size={13} /> Test snippets
-        </button>
-        <div className={`status-pill ${settings.enabled ? 'on' : 'off'}`}>
-          <Toggle on={!!settings.enabled} label={settings.enabled ? 'Expansion on' : 'Expansion paused'}
-                  onChange={() => setSetting({ enabled: !settings.enabled })} />
+        <div className="appbar-side end">
+          <button className="btn ghost sm" onClick={() => setShowStats(true)} title="Usage statistics">
+            <Icon name="chart" size={14} /> Usage statistics
+          </button>
+          <button className="btn ghost sm" onClick={() => setShowTest(true)}>
+            <Icon name="play" size={13} /> Test snippets
+          </button>
+          <div className={`status-pill ${settings.enabled ? 'on' : 'off'}`}>
+            <Toggle on={!!settings.enabled} label={settings.enabled ? 'Expansion on' : 'Expansion paused'}
+                    onChange={() => setSetting({ enabled: !settings.enabled })} />
+          </div>
         </div>
       </header>
 
@@ -968,7 +997,7 @@ export default function App() {
                   )}
                 </div>
                 <div className="editor-foot">
-                  <span>{(liveDraft.expansion || '').length.toLocaleString()} characters</span>
+                  <span>{(liveDraft.expansion || '').length.toLocaleString()} character{(liveDraft.expansion || '').length === 1 ? '' : 's'}</span>
                   {liveDraft.format === 'rich' && <span>Rich text is pasted with formatting. GIFs stay animated only in apps that support them.</span>}
                   <span className="spacer" />
                   <button type="button" className="linkbtn" onClick={() => setSetting({ showPreview: !showPreview })}>
@@ -986,7 +1015,7 @@ export default function App() {
                   <div className="preview-body">
                     {!preview ? <span className="dim">…</span>
                       : preview.error ? <span className="dim">Preview unavailable.</span>
-                      : preview.rich ? <div className="preview-rich" dangerouslySetInnerHTML={{ __html: preview.html }} />
+                      : preview.rich ? <div className="preview-rich" dangerouslySetInnerHTML={{ __html: previewHtml }} />
                       : !preview.text ? <span className="dim">Nothing yet — type the expansion above.</span>
                       : preview.cursorAt >= 0
                         ? <div className="preview-text">{preview.text.slice(0, preview.cursorAt)}<span className="pv-caret" title="{cursor} lands here" />{preview.text.slice(preview.cursorAt)}</div>
@@ -1004,7 +1033,7 @@ export default function App() {
       </div>
 
       {showPrefs && (
-        <Preferences settings={settings} platform={platform} admin={admin} version={version} groups={groups} stats={data.stats || {}}
+        <Preferences settings={settings} platform={platform} admin={admin} version={version} groups={groups} stats={data.stats || {}} hotkeyFailed={hotkeyFailed}
                      conflictCount={conflicts.size} onOpenStats={() => { setShowPrefs(false); setShowStats(true); }}
                      onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
@@ -1202,7 +1231,7 @@ const PREF_ICON = {
   Apps: ['grid', 'sky'], Updates: ['refresh', 'green'], Data: ['database', 'rose'], 'Your Snippy': ['sparkles', 'teal']
 };
 
-function Preferences({ settings, platform, admin, version, groups = [], stats = {}, conflictCount = 0, onOpenStats, onChange, onClose }) {
+function Preferences({ settings, platform, admin, version, groups = [], stats = {}, hotkeyFailed = [], conflictCount = 0, onOpenStats, onChange, onClose }) {
   const [tab, setTab] = useState('General');
   const [apps, setApps] = useState([]);
   const [appsSupported, setAppsSupported] = useState(true);
@@ -1349,19 +1378,19 @@ function Preferences({ settings, platform, admin, version, groups = [], stats = 
             <h3>Global hotkeys</h3>
             <p className="pref-intro">These work in any app, even while Snippy is in the background.</p>
             <PrefRow title="Clipboard history" hint="Your last 10 copies: pick one to paste it.">
-              <HotkeyInput value={settings.hotkeyClipboard} onChange={(v) => onChange({ hotkeyClipboard: v })} />
+              <HotkeyInput value={settings.hotkeyClipboard} taken={hotkeyFailed.includes('hotkeyClipboard')} onChange={(v) => onChange({ hotkeyClipboard: v })} />
             </PrefRow>
             <PrefRow title="Quick search" hint="Search your library and insert a snippet anywhere.">
-              <HotkeyInput value={settings.hotkeySearch} onChange={(v) => onChange({ hotkeySearch: v })} />
+              <HotkeyInput value={settings.hotkeySearch} taken={hotkeyFailed.includes('hotkeySearch')} onChange={(v) => onChange({ hotkeySearch: v })} />
             </PrefRow>
             <PrefRow title="Toggle expansion on / off">
-              <HotkeyInput value={settings.hotkeyToggle} onChange={(v) => onChange({ hotkeyToggle: v })} />
+              <HotkeyInput value={settings.hotkeyToggle} taken={hotkeyFailed.includes('hotkeyToggle')} onChange={(v) => onChange({ hotkeyToggle: v })} />
             </PrefRow>
             <PrefRow title="Turn expansion on">
-              <HotkeyInput value={settings.hotkeyEnable} onChange={(v) => onChange({ hotkeyEnable: v })} />
+              <HotkeyInput value={settings.hotkeyEnable} taken={hotkeyFailed.includes('hotkeyEnable')} onChange={(v) => onChange({ hotkeyEnable: v })} />
             </PrefRow>
             <PrefRow title="Turn expansion off">
-              <HotkeyInput value={settings.hotkeyDisable} onChange={(v) => onChange({ hotkeyDisable: v })} />
+              <HotkeyInput value={settings.hotkeyDisable} taken={hotkeyFailed.includes('hotkeyDisable')} onChange={(v) => onChange({ hotkeyDisable: v })} />
             </PrefRow>
           </section>
         )}
@@ -1527,7 +1556,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.10'}</p>
+        <p className="dim small">Version {version || '0.1.11'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.
