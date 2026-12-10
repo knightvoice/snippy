@@ -3,6 +3,7 @@ import MenuBar from './MenuBar.jsx';
 import { Modal, HotkeyInput, Toggle } from './components.jsx';
 import Icon, { LogoMark } from './icons.jsx';
 import RichEditor from './RichEditor.jsx';
+import Feedback from './Feedback.jsx';
 import { textToHtml, htmlToText, cleanHtml, findConflicts, conflictsFor, imageFilesFrom, readFileAsDataUrl } from './richtext.js';
 
 const localId = (p = 's') => p + '-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
@@ -52,6 +53,7 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [showPrefs, setShowPrefs] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
+  const [showFeedback, setShowFeedback] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTest, setShowTest] = useState(false);
   const [showStats, setShowStats] = useState(false);
@@ -617,6 +619,7 @@ export default function App() {
       { label: 'Keyboard Shortcuts', onClick: () => setShowShortcuts(true) },
       { label: 'Macros & placeholders', onClick: () => setShowMacros(true) },
       { sep: true },
+      { label: 'Send feedback…', onClick: () => setShowFeedback(true) },
       { label: 'About Snippy', onClick: () => setShowAbout(true) }
     ]
   };
@@ -1038,6 +1041,7 @@ export default function App() {
                      onChange={setSetting} onClose={() => setShowPrefs(false)} />
       )}
       {showAbout && <About onClose={() => setShowAbout(false)} version={version} />}
+      {showFeedback && <Feedback onClose={() => setShowFeedback(false)} platform={platform} />}
       {showShortcuts && <Shortcuts onClose={() => setShowShortcuts(false)} />}
       {showTest && <TestPage hit={testHit} enabled={!!settings.enabled} onClose={() => setShowTest(false)} />}
       {showStats && <Stats stats={data.stats || {}} groups={groups} onClose={() => setShowStats(false)} />}
@@ -1556,7 +1560,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.12'}</p>
+        <p className="dim small">Version {version || '0.1.13'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.

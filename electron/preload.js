@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('api', {
   setRunAsAdmin: (on) => ipcRenderer.invoke('set-run-as-admin', on),
   appReady: () => ipcRenderer.send('app-ready'), // first data drawn: the opening animation can finish
   openCoffee: () => ipcRenderer.send('open-coffee'), // opens the Buy Me a Coffee page in the browser
+  sendFeedback: (f) => ipcRenderer.invoke('send-feedback', f), // Help ▸ Send feedback…
   previewSnippet: (snip) => ipcRenderer.invoke('preview-snippet', snip),
   readClipboardImage: () => ipcRenderer.invoke('read-clipboard-image'),
   fetchImage: (url) => ipcRenderer.invoke('fetch-image', url),

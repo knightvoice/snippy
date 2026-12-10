@@ -376,16 +376,63 @@ ipcMain.on('app-ready', (e) => {
   if (mainWindow && !mainWindow.isDestroyed() && e.sender === mainWindow.webContents) mainReadyResolve();
 });
 
-// "Buy me a coffee" in the app bar. The address is fixed here, so the page
-// can only ever open this one link in the browser.
-const COFFEE_URL = 'https://buymeacoffee.com/knightvoice';
-let coffeeOpenedAt = 0;
-ipcMain.on('open-coffee', (e) => {
+// Links the window can open in the browser (Buy Me a Coffee in the app bar).
+// The addresses are fixed here, so the page can only ever open these.
+const LINKS = {
+  coffee: 'https://buymeacoffee.com/knightvoice'
+};
+const linkOpenedAt = {};
+function openLink(e, name) {
   if (!mainWindow || mainWindow.isDestroyed() || e.sender !== mainWindow.webContents) return;
+  if (!Object.prototype.hasOwnProperty.call(LINKS, name)) return;
   const now = Date.now();
-  if (now - coffeeOpenedAt < 1500) return; // a double-click opens one tab, not two
-  coffeeOpenedAt = now;
-  shell.openExternal(COFFEE_URL).catch((err) => console.warn('[coffee] could not open the link:', err.message));
+  if (now - (linkOpenedAt[name] || 0) < 1500) return; // a double-click opens one tab, not two
+  linkOpenedAt[name] = now;
+  shell.openExternal(LINKS[name]).catch((err) => console.warn('[link] could not open', name + ':', err.message));
+}
+ipcMain.on('open-coffee', (e) => openLink(e, 'coffee'));
+
+// Help ▸ Send feedback… sends to the same Supabase table as the form on
+// getsnippy.app/feedback. The publishable key is public by design (it's in the
+// website's code too): the database only lets it add feedback, never read it.
+const FEEDBACK_URL = 'https://ltodcnnfmsmpbltczscz.supabase.co/rest/v1/feedback';
+const FEEDBACK_KEY = 'sb_publishable_z-ZnIjEl4zm3Fm2ozM-CMQ_h7aL3ngB';
+const FEEDBACK_KINDS = ['idea', 'problem', 'praise', 'other'];
+let feedbackSentAt = 0;
+let feedbackBusy = false; // one send at a time
+handle('send-feedback', async (_e, input) => {
+  const f = input && typeof input === 'object' ? input : {};
+  const message = String(f.message || '').trim().slice(0, 2000);
+  if (!message) return { ok: false, error: 'Write a message first.' };
+  const email = String(f.email || '').trim();
+  if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) return { ok: false, error: 'That email address doesn’t look right.' };
+  if (feedbackBusy) return { ok: false, error: 'Still sending your last message.' };
+  if (Date.now() - feedbackSentAt < 20000) return { ok: false, error: 'You just sent feedback. Wait a few seconds before sending more.' };
+  const kind = FEEDBACK_KINDS.includes(f.kind) ? f.kind : 'other';
+  const rating = Number.isInteger(f.rating) && f.rating >= 1 && f.rating <= 5 ? f.rating : null;
+  const system = kind !== 'problem' ? null
+    : process.platform === 'win32' ? 'windows'
+    : process.platform === 'darwin' ? (process.arch === 'arm64' ? 'mac-arm' : 'mac-intel') : null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  feedbackBusy = true;
+  try {
+    // Electron's fetch uses the computer's own network settings (proxy, certificates).
+    const res = await net.fetch(FEEDBACK_URL, {
+      method: 'POST',
+      headers: { apikey: FEEDBACK_KEY, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({ kind, rating, message, email: email || null, system }),
+      signal: ctrl.signal,
+      credentials: 'omit'
+    });
+    if (!res.ok) throw new Error('the server answered ' + res.status);
+    feedbackSentAt = Date.now();
+    return { ok: true };
+  } catch (err) {
+    const why = err && err.name === 'AbortError' ? 'it took too long' : (err && err.message) || 'unknown error';
+    console.warn('[feedback] not sent:', why);
+    return { ok: false, error: 'Couldn’t send it (' + why + '). Check your internet connection and try again.' };
+  } finally { clearTimeout(timer); feedbackBusy = false; }
 });
 
 function showMainWindow() {
@@ -552,7 +599,7 @@ function createTray() {
   let img = nativeImage.createFromPath(ICON_PATH);
   if (img.isEmpty()) img = nativeImage.createEmpty();
   tray = new Tray(img);
-  tray.setToolTip('Snippy — text expander');
+  tray.setToolTip('Snippy'); // just the name, nothing after it
   tray.on('click', createWindow);
   refreshTray();
 }
