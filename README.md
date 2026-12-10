@@ -4,6 +4,8 @@ A cross-platform **text expander**: type a short abbreviation anywhere and it in
 into longer text, formatted text, or even pictures and GIFs. Snippy runs quietly in your system
 tray and works in any app.
 
+**Website and downloads:** [getsnippy.app](https://getsnippy.app/)
+
 **Highlights**
 
 - **Rich text snippets** with bold, italic, links, lists, **pictures and GIFs**
