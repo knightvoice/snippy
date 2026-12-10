@@ -30,7 +30,7 @@
   --shadow-lg: 0 16px 48px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .3);
   --scrim: rgba(5, 6, 8, .62);
 
-  --r-sm: 5px; --r: 7px; --r-lg: 10px;
+  --r-sm: 5px; --r: 8px; --r-lg: 10px;
   --dur: .12s;
 }
 
@@ -105,7 +105,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 /* Buy Me a Coffee: their yellow, so it's recognisable at a glance. */
 .coffee-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-  height: 30px; padding: 0 14px 0 11px; border-radius: 999px;
+  height: 30px; padding: 0 14px 0 11px; border-radius: 8px; /* rounded square, like the logo */
   border: 1px solid rgba(0, 0, 0, .14); background: #ffdd00; color: #1c1600;
   font-size: 12.5px; font-weight: 650; white-space: nowrap;
   box-shadow: 0 1px 2px rgba(0, 0, 0, .22);
@@ -148,7 +148,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 .menu-sep { height: 1px; background: var(--line); margin: 5px 6px; }
 .menu-heading { padding: 7px 8px 3px 30px; font-size: 11px; font-weight: 600; color: var(--text-3); }
 
-.status-pill { display: flex; align-items: center; padding: 3px 10px 3px 6px; border-radius: 999px; border: 1px solid var(--line); }
+.status-pill { display: flex; align-items: center; padding: 3px 10px 3px 6px; border-radius: 8px; border: 1px solid var(--line); }
 .status-pill.on { background: var(--ok-soft); border-color: transparent; }
 .status-pill.off .switch-label { color: var(--text-2); }
 
@@ -272,7 +272,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 .crumbs { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); margin-bottom: 3px; white-space: pre; }
 .crumbs .icon { color: var(--text-3); }
 .editor-title h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tag { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn-text); }
+.tag { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--warn-bg); color: var(--warn-text); }
 .editor-tools { display: flex; gap: 2px; }
 .save-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-3); padding-bottom: 6px; white-space: nowrap; }
 .save-state.saved { color: var(--ok); }
@@ -368,10 +368,10 @@ code {
 }
 
 /* ---- switch ---- */
-.switch { display: inline-flex; align-items: center; gap: 8px; background: none; border: none; padding: 2px; border-radius: 999px; }
-.switch-track { width: 34px; height: 20px; border-radius: 999px; background: var(--line-strong); position: relative; transition: background .15s; flex: 0 0 auto; }
+.switch { display: inline-flex; align-items: center; gap: 8px; background: none; border: none; padding: 2px; border-radius: 6px; }
+.switch-track { width: 34px; height: 20px; border-radius: 6px; background: var(--line-strong); position: relative; transition: background .15s; flex: 0 0 auto; }
 .switch.on .switch-track { background: var(--accent); }
-.switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; background: #fff; border-radius: 50%; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s ease; }
+.switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; background: #fff; border-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s ease; }
 .switch.on .switch-thumb { transform: translateX(14px); }
 .switch.small .switch-track { width: 28px; height: 16px; }
 .switch.small .switch-thumb { width: 12px; height: 12px; }
@@ -450,10 +450,10 @@ code {
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .chip {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 3px 2px 9px;
-  background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 6px;
   font-size: 12px; font-family: var(--font-mono);
 }
-.chip button { display: inline-flex; background: none; border: none; color: var(--text-3); padding: 3px; border-radius: 999px; }
+.chip button { display: inline-flex; background: none; border: none; color: var(--text-3); padding: 3px; border-radius: 4px; }
 .chip button:hover { color: var(--danger); background: var(--danger-soft); }
 
 /* shortcuts / macros / stats tables */

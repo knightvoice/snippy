@@ -1556,7 +1556,7 @@ function About({ onClose, version }) {
       <div className="about">
         <LogoMark size={52} />
         <h2>Snippy</h2>
-        <p className="dim small">Version {version || '0.1.11'}</p>
+        <p className="dim small">Version {version || '0.1.12'}</p>
         <p>
           Snippy is a text expander. Give short abbreviations (like <code>;sig</code>) their own
           longer text, and whenever you type one in any app, Snippy replaces it with the full text.
@@ -1685,66 +1685,66 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
     {
       title: 'Date & time',
       rows: [
-        ['{date}', 'Today’s date, e.g. 12/4/2026.'],
-        ['{time}', 'The current time, e.g. 3:42:10 PM.'],
-        ['{datetime}', 'Date and time together.'],
-        ['{date +3d}', 'Date math — shift the date/time by an amount. Here, 3 days from now.'],
-        ['{date -1mo}', 'One month ago. Units: s=seconds, m=minutes, h=hours, d=days, w=weeks, mo=months, y=years.'],
-        ['{time +2h}', 'Two hours from now. Works on {date}, {time} and {datetime}.']
+        ['{date}', 'Today’s date.'],
+        ['{time}', 'The time right now.'],
+        ['{datetime}', 'Today’s date and the time.'],
+        ['{date +3d}', 'The date 3 days from now. Use + for later and - for earlier.'],
+        ['{date -1mo}', 'The date 1 month ago. You can use s (seconds), m (minutes), h (hours), d (days), w (weeks), mo (months) and y (years).'],
+        ['{time +2h}', 'The time 2 hours from now.']
       ]
     },
     {
-      title: 'Dynamic values',
+      title: 'Changing values',
       rows: [
-        ['{clipboard}', 'Pastes whatever is currently on your clipboard into the expansion.'],
-        ['{random:yes|no|maybe}', 'Picks one of the options at random each time the snippet fires. Separate options with |, or put each in quotes: {random:"yes" "no" "of course"}.'],
-        ['{uuid}', 'A brand-new random ID (UUID) each time, e.g. for tickets or filenames.'],
-        ['{counter}', 'A number that goes up by 1 each time you use this snippet. Every snippet keeps its own count (remembered between restarts); delete a snippet and a new one starts again at 1.']
+        ['{clipboard}', 'Whatever you copied last.'],
+        ['{random:yes|no|maybe}', 'Picks one of the words at random each time. Put | between them.'],
+        ['{uuid}', 'A random code that’s different every time, e.g. for ticket or file names.'],
+        ['{counter}', 'A number that goes up by 1 each time you use this snippet: 1, 2, 3…']
       ]
     },
     {
-      title: 'Cursor & fill-in',
+      title: 'Ask me when it runs',
       rows: [
-        ['{cursor}', 'Where your typing cursor lands after the snippet is inserted — handy for jumping into the middle of a template.'],
-        ['{field:Name}', 'Pops up a fill-in form: a single-line box labelled “Name”. The value you enter replaces the placeholder.'],
-        ['{field:Name=Alex}', 'Same, but pre-filled with a default (“Alex”) you can keep or overwrite.'],
-        ['{area:Notes}', 'A fill-in prompt with a larger, multi-line box — for longer answers.'],
-        ['{choice:Title=Mr|Mrs|Ms}', 'A dropdown in the fill-in form, labelled “Title”, with the options separated by |. The first option is picked by default. Leave out the label for a quick one: {choice:Yes|No}.'],
-        ['{toggle:Add phone}Call me on 555 0100{/toggle}', 'A checkbox in the fill-in form. Tick it and the text between the tags is included; leave it unticked and it’s left out. Add =on to tick it by default: {toggle:Add phone=on}.']
+        ['{cursor}', 'Puts your text cursor here when the snippet is done, so you can carry on typing in the middle.'],
+        ['{field:Name}', 'Asks you for a short answer (here, a name) and puts it in this spot.'],
+        ['{field:Name=Alex}', 'The same, but the box already says “Alex”. Keep it or type something else.'],
+        ['{area:Notes}', 'Asks you for a longer answer, in a bigger box.'],
+        ['{choice:Title=Mr|Mrs|Ms}', 'Lets you pick from a list: Mr, Mrs or Ms. The first one is picked unless you change it.'],
+        ['{toggle:Add phone}Call me on 555 0100{/toggle}', 'A tick box. Ticked: the text between the two tags is added. Not ticked: it’s left out.']
       ]
     },
     {
-      title: 'Keys & automation',
-      note: 'Plain-text snippets only. Snippy types the text and presses the keys in order, so one snippet can fill out a whole form.',
+      title: 'Press keys',
+      note: 'Plain-text snippets only. Snippy types the text and presses these keys for you, one after another, so one snippet can fill in a whole form.',
       rows: [
-        ['{tab}', 'Presses Tab: jumps to the next box in a form.'],
-        ['{enter}', 'Presses Enter: submits a form or sends a message.'],
-        ['{tab*3}', 'Add *number to press a key several times in a row. Works on every key below.'],
-        ['{up} {down} {left} {right}', 'Arrow keys, e.g. to pick from a dropdown on a web page.'],
-        ['{esc} {home} {end} {backspace} {delete}', 'Other single keys: Esc, Home, End, Backspace, Delete (also {pageup}, {pagedown}).'],
-        ['{key:ctrl+s}', 'Any key or shortcut: ctrl, shift, alt, win (cmd on a Mac) plus a letter, number, F1–F12 or key name, joined with +.'],
-        ['{wait:500}', 'Pauses for that many milliseconds (1000 = 1 second, up to 10 seconds), e.g. while a page loads.']
+        ['{tab}', 'Presses Tab, to jump to the next box.'],
+        ['{enter}', 'Presses Enter, to send or submit.'],
+        ['{tab*3}', 'Presses a key more than once. Here: Tab, 3 times. Works with every key.'],
+        ['{up} {down} {left} {right}', 'The arrow keys.'],
+        ['{esc} {home} {end} {backspace} {delete}', 'Esc, Home, End, Backspace and Delete. {pageup} and {pagedown} work too.'],
+        ['{key:ctrl+s}', 'Presses a shortcut, here Ctrl+S. Join the keys with +. Use win for the Windows key, or cmd on a Mac.'],
+        ['{wait:500}', 'Waits a moment before going on, e.g. while a page loads. 1000 is 1 second (10 seconds at most).']
       ]
     },
     {
-      title: 'Reuse',
+      title: 'Snippets inside snippets',
       rows: [
-        ['{snippet:;sig}', 'Inserts another snippet by its abbreviation — e.g. your signature at the end of every email template. Its macros and fill-ins work too, and it can come from a group that’s switched off. Swap ;sig for the abbreviation of the snippet you want.']
+        ['{snippet:;sig}', 'Puts another snippet in this spot, e.g. your signature at the end of an email. Change ;sig to that snippet’s abbreviation.']
       ]
     }
   ];
   return (
     <Modal title="Macros & placeholders" onClose={onClose} wide>
       <p className="dim small">
-        Type any of these inside a snippet’s <b>Expansion</b> and Snippy fills them in when the
-        snippet fires. You can mix several in one snippet. Reuse the same <code>{'{field:Label}'}</code>
-        {' '}twice and it only asks once.
+        Put these in a snippet’s <b>Expansion</b>. When the snippet runs, Snippy swaps each one for
+        the real thing. You can use as many as you like in one snippet, and if the same
+        {' '}<code>{'{field:…}'}</code> appears twice, Snippy only asks once.
       </p>
       {onInsert
         ? <div className="macro-callout"><Icon name="plus" size={14} stroke={2.4} /><span>Click any macro to insert it at the cursor in <b>{target}</b>.</span></div>
         : <div className="macro-callout muted">Open a snippet first to insert macros from this list.</div>}
       {sections.map((sec) => (
-        <div className="macro-sec" key={sec.title} ref={sec.title === 'Reuse' ? reuseRef : undefined}>
+        <div className="macro-sec" key={sec.title} ref={sec.title === 'Snippets inside snippets' ? reuseRef : undefined}>
           <h3 className="stats-h">{sec.title}</h3>
           {sec.note && <p className="dim small macro-note">{sec.note}</p>}
           <table className="macro-table">
@@ -1765,9 +1765,10 @@ function Macros({ onClose, onInsert, target, snippets = [], focus }) {
         </div>
       ))}
       <p className="dim small">
-        <code>{'{cursor}'}</code> and the key macros work in plain-text snippets only (in a snippet that presses keys, <code>{'{cursor}'}</code> is ignored). <b>Smart case</b> (Preferences ▸ Expansion) also adapts a snippet to how you type its
-        trigger: <code>;sig</code> stays as written, <code>;Sig</code> Capitalizes it, and
-        {' '}<code>;SIG</code> makes it ALL CAPS.
+        <code>{'{cursor}'}</code> and the keys only work in plain-text snippets, and <code>{'{cursor}'}</code> is skipped
+        in a snippet that presses keys. With <b>Smart case</b> on (Preferences ▸ Expansion), how you type
+        the abbreviation changes the result: <code>;Sig</code> starts it with a capital letter and
+        {' '}<code>;SIG</code> writes it all in capitals.
       </p>
     </Modal>
   );
